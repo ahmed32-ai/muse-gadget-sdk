@@ -539,6 +539,7 @@ typedef struct {
     uint8_t buf[MG_CTLQ_RING];   /* [uint16_t len LE, len bytes] records, oldest first */
     uint16_t used;               /* bytes of buf in use */
     uint8_t n, most;             /* records waiting; most: the most ever (a bench line) */
+    uint8_t ends;                /* of n, those through the last end the device sent itself (owe_heard_ends) */
     uint16_t most_bytes;         /* the most bytes ever waiting (a bench line) */
     bool mtu_wait;               /* the head waits for the MTU exchange, since mtu_since */
     uint32_t mtu_since;
@@ -618,8 +619,9 @@ typedef struct {
     bool wire_held, wire_open;          /* the client heard a button_down without its button_up / its stop_mic yet */
     bool wire_utterance;                /* ...and that press carries an utterance (wire_note): its stop_mic follows */
     bool wire_capturing;                /* a capture's change_data_type went without its stop_mic, whoever started it */
-    bool ends_owed;                     /* an up or stop_mic the device sent itself waits among the replies */
-    bool owe_up, owe_stop;              /* ...or found no room even there: still owed, ahead of any later press */
+    bool owe_up, owe_stop;              /* an up or stop_mic the device sent itself that found no room among the
+                                         * replies: still owed, ahead of any later press (one kept there:
+                                         * ctlq.ends, inlq.ends) */
     bool setup_changing;   /* mg_proto_proof_reset running: a sealed clear the old session took is dropped */
     uint16_t mtu;
     bool subs_caps_sent;         /* subtitle capabilities answered on this connection (resent if the MTU changes) */
@@ -752,6 +754,7 @@ typedef struct {
     struct {
         uint8_t n, head;
         uint8_t stops;           /* of n, stream stops (MG_INLQ_STOPS at most) */
+        uint8_t ends;            /* of n, those through the last end the device sent itself (owe_heard_ends) */
         bool draining;           /* inlq_out() running: a reply sent meanwhile joins the tail */
         uint8_t len[MG_INLQ_SLOTS];
         uint8_t rep[MG_INLQ_SLOTS];  /* copies of it to send (a stop answered once per client stop: send_stops) */

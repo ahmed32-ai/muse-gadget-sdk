@@ -167,6 +167,22 @@ class PressTransport(unittest.TestCase):
         self.run_case("owed_ends_first", "owed ends first: a device-ended turn's up and stop go before the next "
                       "press's button_down")
 
+    def test_a_button_down_never_goes_ahead_of_waiting_owed_ends(self) -> None:
+        self.run_case("ends_waiting_down_after", "ends waiting, down after: a button_down never goes ahead of owed ends "
+                      "still in the reply outbox")
+
+    def test_a_button_down_goes_at_once_after_the_owed_ends_have_gone(self) -> None:
+        self.run_case("ends_gone_down_at_once", "ends gone, down at once: once the owed ends have gone, a button_down "
+                      "goes ahead of a waiting reply")
+
+    def test_a_reply_behind_the_owed_ends_does_not_hold_a_button_down(self) -> None:
+        self.run_case("ends_gone_reply_behind", "ends gone, reply behind: once the owed ends have gone, a button_down "
+                      "goes ahead of a reply that waited behind them")
+
+    def test_owed_ends_kept_behind_an_in_line_answer_go_first(self) -> None:
+        self.run_case("ends_kept_inline_first", "ends kept in line first: owed ends kept behind an in-line answer "
+                      "still go before the next button_down")
+
 
 if __name__ == "__main__":
     unittest.main()

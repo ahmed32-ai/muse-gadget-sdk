@@ -209,6 +209,7 @@ static void ctlq_reset(mg_ctlq_t *q)
 {
     q->used = 0;
     q->n = 0;
+    q->ends = 0;
     q->mtu_wait = false;
 }
 
@@ -253,6 +254,9 @@ static bool ctlq_flush(mg_proto_t *p)
         q->used = (uint16_t)(q->used - (2 + len));
         memmove(q->buf, q->buf + 2 + len, q->used);
         q->n--;
+        if (q->ends) {
+            q->ends--;
+        }
     }
     q->mtu_wait = false;
     return true;
@@ -403,14 +407,19 @@ static bool inlq_out(mg_proto_t *p)
         uint8_t m[MG_INLQ_MSG];
         size_t len = p->inlq.len[p->inlq.head];
         memcpy(m, p->inlq.msg[p->inlq.head], len);
+        bool end = false;
         if (p->inlq.rep[p->inlq.head] > 1) {
             p->inlq.rep[p->inlq.head]--;   /* one copy off before it goes */
         } else {
             p->inlq.head = (uint8_t)((p->inlq.head + 1) % MG_INLQ_SLOTS);   /* off before it goes, as cmdq_run */
             p->inlq.n--;
             p->inlq.stops -= is_stream_stop(m, len);
+            end = p->inlq.ends && !--p->inlq.ends;   /* the last owed end kept here */
         }
         outbox_put(p, m, len);
+        if (end && p->ctlq.n) {
+            p->ctlq.ends = p->ctlq.n;   /* ...waits at the outbox's tail now */
+        }
     }
     p->inl = inl;
     p->inlq.draining = false;
@@ -990,8 +999,12 @@ static bool end_out(mg_proto_t *p, const uint8_t *m, size_t n)
     if (!send_control(p, m, n)) {
         return false;
     }
-    if (p->ctlq.n || p->inlq.n || p->inlq.draining) {
-        p->ends_owed = true;   /* kept, not sent: (ctlq/inlq keep order among themselves) */
+    /* Kept, not sent: it's the last of the replies, behind the in-line answers kept if any are, else in the outbox.
+     * Its place stays owed until everything up to it has gone (ctlq_flush, inlq_out), whatever waits behind it. */
+    if (p->inlq.n) {
+        p->inlq.ends = p->inlq.n;
+    } else if (p->ctlq.n) {
+        p->ctlq.ends = p->ctlq.n;
     }
     return true;
 }
@@ -1004,13 +1017,7 @@ static bool ends_owed(mg_proto_t *p)
     if (!p->owe_up && p->owe_stop && end_out(p, k_end_stop, sizeof(k_end_stop))) {
         p->owe_stop = false;
     }
-    if (p->owe_up || p->owe_stop) {
-        return true;
-    }
-    if (p->ends_owed && !p->ctlq.n && !p->inlq.n && !p->inlq.draining) {
-        p->ends_owed = false;
-    }
-    return p->ends_owed;
+    return p->owe_up || p->owe_stop || p->ctlq.ends || p->inlq.ends;
 }
 
 static void send_end(mg_proto_t *p, bool up)
@@ -1792,7 +1799,7 @@ static void reset_connection(mg_proto_t *p)
     bool keep_held = p->capq.held_turn && MG_HELD_TURN_DROP_QUEUES && mg_proto_held_turn_queueable(p);
     p->tp.mode = 0;   /* a throughput test ends with the connection, unreported */
     memset(p->tp.runs, 0, sizeof(p->tp.runs));
-    p->inlq.n = p->inlq.head = p->inlq.stops = 0;
+    p->inlq.n = p->inlq.head = p->inlq.stops = p->inlq.ends = 0;
     p->in_seq = p->seq_hi = p->rx_seq = 0;
     p->inl = false;
     p->stops_owed = 0;
@@ -1929,7 +1936,7 @@ const mg_settings_t *mg_proto_settings(const mg_proto_t *p)
 void mg_proto_connect(mg_proto_t *p)
 {
     p->wire_held = p->wire_open = p->wire_utterance = p->wire_capturing = false;
-    p->ends_owed = p->owe_up = p->owe_stop = false;   /* a new link: nothing of an old press is owed */
+    p->owe_up = p->owe_stop = false;   /* a new link: nothing of an old press is owed (nor kept: reset_connection) */
     stream_abort(p, false);
     /* Settings 7, 13 and 14 are the device's own, kept across connections and
      * reboots: SBC / 16000 / 32 on a fresh device. */
@@ -1950,7 +1957,7 @@ void mg_proto_connect(mg_proto_t *p)
 void mg_proto_disconnect(mg_proto_t *p)
 {
     p->wire_held = p->wire_open = p->wire_utterance = p->wire_capturing = false;
-    p->ends_owed = p->owe_up = p->owe_stop = false;
+    p->owe_up = p->owe_stop = false;
     bool was = p->connected;
     stream_abort(p, false);   /* nobody left to tell */
     reset_connection(p);

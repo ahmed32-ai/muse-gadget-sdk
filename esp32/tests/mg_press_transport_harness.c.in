@@ -39,6 +39,7 @@ static const uint8_t silence[240];
 static bool blocked;              /* the stack refuses every notification */
 static bool block_data;           /* the Data channel is full; Control still goes */
 static bool block_control;        /* the stack refuses Control notifications; Data still goes */
+static int control_room = -1;     /* Control notifications the stack takes before it refuses (-1: no limit) */
 static size_t alloc_limit = 4096;
 static unsigned data, controls, ends;
 static uint8_t heard[48];         /* what the client heard, in order: 'D'own, 'L'abel, 'A'udio, 'U'p, 'S'top, 'G' other */
@@ -56,6 +57,12 @@ static bool notify(void *ctx, mg_ch_t ch, const uint8_t *m, size_t n)
     }
     if (ch == MG_CH_CONTROL && block_control) {
         return false;
+    }
+    if (ch == MG_CH_CONTROL && control_room >= 0) {
+        if (!control_room) {
+            return false;
+        }
+        control_room--;
     }
     if (ch == MG_CH_DATA) {
         data++;
@@ -138,6 +145,7 @@ static void init(mg_proto_t *p)
     blocked = false;
     block_data = false;
     block_control = false;
+    control_room = -1;
     alloc_limit = 4096;
 }
 
@@ -932,14 +940,119 @@ static void owed_ends_first(void)
     mg_proto_subscribe(&p, MG_CH_DATA, false);
     blocked = true;
     mg_proto_live_end(&p, true);   /* its ends: owed, kept in the reply outbox */
-    assert(nheard == 2 && !memcmp(heard, "DL", 2) && p.ends_owed);
+    assert(nheard == 2 && !memcmp(heard, "DL", 2) && p.ctlq.ends == 2);
     mg_proto_subscribe(&p, MG_CH_DATA, true);
     assert(mg_proto_gesture(&p, mg_gesture_button_down) && p.capq.nctl == 1);   /* queued, behind the ends */
     blocked = false;
     drain(&p);
-    assert(nheard == 5 && !memcmp(heard, "DLUSD", 5) && !p.ends_owed && p.wire_held);
+    assert(nheard == 5 && !memcmp(heard, "DLUSD", 5) && !p.ctlq.ends && p.wire_held);
     stop(&p);
     puts("PASS owed ends first: a device-ended turn's up and stop go before the next press's button_down");
+}
+
+static void ends_waiting_down_after(void)
+{
+    static mg_proto_t p;
+    /* A device-ended turn's up and stop wait in the reply outbox (the stack refused them). The stack has room again
+     * when the next press comes, before anything was pumped: its button_down goes after them, never ahead. */
+    init(&p);
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    mg_proto_subscribe(&p, MG_CH_DATA, false);
+    blocked = true;
+    mg_proto_live_end(&p, true);   /* its ends: owed, kept in the reply outbox */
+    mg_proto_subscribe(&p, MG_CH_DATA, true);
+    blocked = false;
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && !strcmp(heard_from(0), "DLUSD"));
+    stop(&p);
+    puts("PASS ends waiting, down after: a button_down never goes ahead of owed ends still in the reply outbox");
+}
+
+static void ends_gone_down_at_once(void)
+{
+    static mg_proto_t p;
+    /* A device-ended turn's up and stop wait among the replies (the stack refused them), then go, with nothing of a
+     * capture waiting. A reply the stack refuses after that waits in the reply outbox; the next press's button_down
+     * still goes at once, ahead of it (mgcommands.h), as if no end had ever been owed. */
+    init(&p);
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    mg_proto_subscribe(&p, MG_CH_DATA, false);
+    blocked = true;
+    mg_proto_live_end(&p, true);   /* its ends: owed, kept in the reply outbox */
+    mg_proto_subscribe(&p, MG_CH_DATA, true);
+    blocked = false;
+    drain(&p);
+    assert(!strcmp(heard_from(0), "DLUS") && !p.ctlq.n && !p.capq.nctl);
+    blocked = true;
+    uint8_t get[1] = { mg_command_get_settings };
+    mg_proto_write(&p, MG_CH_CONTROL, get, sizeof(get));   /* its reply waits */
+    assert(p.ctlq.n);
+    blocked = false;
+    unsigned c0 = controls;
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && controls == c0 + 1 && heard[nheard - 1] == 'D' &&
+           p.ctlq.n == 1);   /* ahead of the reply, which still waits */
+    stop(&p);
+    puts("PASS ends gone, down at once: once the owed ends have gone, a button_down goes ahead of a waiting reply");
+}
+
+static void ends_gone_reply_behind(void)
+{
+    static mg_proto_t p;
+    /* A device-ended turn's up and stop wait among the replies, and a setting report waits behind them. The stack
+     * takes the up and the stop, then refuses the report: the ends have gone, so the next press's button_down goes at
+     * once, ahead of the report still waiting. */
+    init(&p);
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    mg_proto_subscribe(&p, MG_CH_DATA, false);
+    blocked = true;
+    mg_proto_live_end(&p, true);   /* its ends: owed, kept in the reply outbox */
+    mg_proto_subscribe(&p, MG_CH_DATA, true);
+    mg_proto_report_setting(&p, mg_setting_parameter_push_to_talk_enabled);   /* waits behind them */
+    assert(p.ctlq.n == 3);
+    blocked = false;
+    control_room = 2;
+    mg_proto_capture_pump(&p);
+    assert(!strcmp(heard_from(0), "DLUS") && p.ctlq.n == 1);
+    control_room = -1;
+    unsigned c0 = controls;
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && controls == c0 + 1 && heard[nheard - 1] == 'D' &&
+           p.ctlq.n == 1);   /* ahead of the report, which still waits */
+    stop(&p);
+    puts("PASS ends gone, reply behind: once the owed ends have gone, a button_down goes ahead of a reply that "
+         "waited behind them");
+}
+
+static void ends_kept_inline_first(void)
+{
+    static mg_proto_t p;
+    /* The reply outbox is full and an in-line answer is kept for room when a device-ended turn owes its up and stop:
+     * they're kept behind that answer. The stack takes the outbox and that answer, then refuses the up and the stop
+     * (now at the outbox's head); it has room again when the next press comes: its button_down goes after them,
+     * never ahead. */
+    init(&p);
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && mg_proto_live_begin(&p, mg_data_type_audio_sbc));
+    blocked = true;
+    for (int i = 0; i < MG_CTLQ_MAX; i++) {
+        mg_proto_report_setting(&p, mg_setting_parameter_push_to_talk_enabled);
+    }
+    assert(p.ctlq.n == MG_CTLQ_MAX && !p.inlq.n);
+    p.inlq.msg[0][0] = mg_command_get_settings;   /* an in-line command's answer, kept for room */
+    p.inlq.len[0] = 1;
+    p.inlq.rep[0] = 1;
+    p.inlq.n = 1;
+    mg_proto_subscribe(&p, MG_CH_DATA, false);
+    mg_proto_live_end(&p, true);   /* its ends: owed, kept behind the in-line answer */
+    assert(p.inlq.n == 3 && !p.owe_up && !p.owe_stop);
+    mg_proto_subscribe(&p, MG_CH_DATA, true);
+    blocked = false;
+    control_room = MG_CTLQ_MAX + 1;
+    mg_proto_capture_pump(&p);
+    assert(!strcmp(heard_from(0), "DL") && p.ctlq.n == 2 && !p.inlq.n);
+    control_room = -1;
+    assert(mg_proto_gesture(&p, mg_gesture_button_down) && !strcmp(heard_from(0), "DLUSD"));
+    drain(&p);
+    assert(!strcmp(heard_from(0), "DLUSD") && !p.capq.nctl && p.wire_held);
+    stop(&p);
+    puts("PASS ends kept in line first: owed ends kept behind an in-line answer still go before the next button_down");
 }
 
 int main(int argc, char **argv)
@@ -953,6 +1066,10 @@ int main(int argc, char **argv)
         { "stale_reproof", stale_reproof },
         { "close_slots", close_slots },
         { "owed_ends_first", owed_ends_first },
+        { "ends_waiting_down_after", ends_waiting_down_after },
+        { "ends_gone_down_at_once", ends_gone_down_at_once },
+        { "ends_gone_reply_behind", ends_gone_reply_behind },
+        { "ends_kept_inline_first", ends_kept_inline_first },
         { "refused_keeps_held_turn", refused_keeps_held_turn },
         { "refused_own_held_turn", refused_own_held_turn },
         { "unbegun_queued", unbegun_queued },

@@ -82,6 +82,178 @@ static void stats_line(muse_spk_dsp_t *d)
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "bass")) {
+        muse_spk_chain_t full_range = { 0 }, high_passed = { 0 };
+        double phase = 0, input_sq = 0, full_range_sq = 0, high_passed_sq = 0;
+        size_t measured = 0;
+        int16_t input[FRAME], a[FRAME], b[FRAME];
+        for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+            for (int i = 0; i < FRAME; i++) {
+                input[i] = (int16_t)(2200 * sin(phase));
+                phase += 2.0 * M_PI * 150 / RATE;
+                a[i] = b[i] = input[i];
+            }
+            muse_spk_chain_run_with_hpf(&full_range, a, FRAME, RATE, -1);
+            muse_spk_chain_run(&high_passed, b, FRAME, RATE);
+            if (frame >= RATE / FRAME) {
+                for (int i = 0; i < FRAME; i++) {
+                    input_sq += (double)input[i] * input[i];
+                    full_range_sq += (double)a[i] * a[i];
+                    high_passed_sq += (double)b[i] * b[i];
+                }
+                measured += FRAME;
+            }
+        }
+        printf("%.1f %.1f %.1f\n", sqrt(input_sq / measured), sqrt(full_range_sq / measured),
+               sqrt(high_passed_sq / measured));
+        return 0;
+    }
+    if (!strcmp(c, "lite")) {
+        muse_spk_chain_t regular = { 0 }, tuned = { 0 };
+        double phase = 0, regular_sq = 0, tuned_sq = 0;
+        size_t measured = 0;
+        int peak = 0;
+        int16_t a[FRAME], b[FRAME];
+        for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+            for (int i = 0; i < FRAME; i++) {
+                int16_t sample = (int16_t)(500 * sin(phase));
+                phase += 2.0 * M_PI * 150 / RATE;
+                a[i] = b[i] = sample;
+            }
+            muse_spk_chain_run(&regular, a, FRAME, RATE);
+            muse_spk_chain_run_with_tuning(&tuned, b, FRAME, RATE, 220, -40, 40);
+            if (frame >= RATE / FRAME) {
+                for (int i = 0; i < FRAME; i++) {
+                    regular_sq += (double)a[i] * a[i];
+                    tuned_sq += (double)b[i] * b[i];
+                    if (abs(b[i]) > peak) peak = abs(b[i]);
+                }
+                measured += FRAME;
+            }
+        }
+        printf("%.1f %.1f %d\n", sqrt(regular_sq / measured), sqrt(tuned_sq / measured), peak);
+        return 0;
+    }
+    if (!strcmp(c, "eq")) {
+        muse_spk_eq_cfg_t cfg, decoded;
+        muse_spk_eq_defaults(&cfg);
+        uint8_t blob[MUSE_SPK_EQ_BLOB_LEN];
+        cfg.band_db[0] = 6;
+        cfg.boost_db = MUSE_SPK_EQ_MAX_BOOST_DB;
+        muse_spk_eq_blob_pack(&cfg, blob);
+        bool blob_ok = muse_spk_eq_blob_unpack(blob, sizeof(blob), &decoded);
+        blob[2] = 7;
+        bool bad_blob_ok = muse_spk_eq_blob_unpack(blob, sizeof(blob), &decoded);
+        muse_spk_eq_t flat = { 0 }, boosted = { 0 }, limited = { 0 };
+        muse_spk_eq_defaults(&cfg);
+        muse_spk_eq_preview(&cfg);
+        double flat_sq = 0, boosted_sq = 0, phase = 0;
+        size_t measured = 0;
+        int16_t pcm[FRAME];
+        for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+            for (int i = 0; i < FRAME; i++) {
+                pcm[i] = (int16_t)(1200 * sin(phase));
+                phase += 2.0 * M_PI * 100 / RATE;
+            }
+            muse_spk_eq_process(&flat, pcm, FRAME, RATE);
+            if (frame >= RATE / FRAME) {
+                for (int i = 0; i < FRAME; i++) flat_sq += (double)pcm[i] * pcm[i];
+                measured += FRAME;
+            }
+        }
+        cfg.band_db[0] = 6;
+        cfg.boost_db = MUSE_SPK_EQ_MAX_BOOST_DB;
+        muse_spk_eq_preview(&cfg);
+        phase = 0;
+        int peak = 0;
+        for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+            for (int i = 0; i < FRAME; i++) {
+                pcm[i] = (int16_t)(1200 * sin(phase));
+                phase += 2.0 * M_PI * 100 / RATE;
+            }
+            muse_spk_eq_process(&boosted, pcm, FRAME, RATE);
+            if (frame >= RATE / FRAME) {
+                for (int i = 0; i < FRAME; i++) {
+                    boosted_sq += (double)pcm[i] * pcm[i];
+                    if (abs(pcm[i]) > peak) peak = abs(pcm[i]);
+                }
+            }
+        }
+        cfg.band_db[2] = 6;
+        muse_spk_eq_preview(&cfg);
+        phase = 0;
+        int limited_peak = 0;
+        for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+            for (int i = 0; i < FRAME; i++) {
+                pcm[i] = (int16_t)(32000 * sin(phase));
+                phase += 2.0 * M_PI * 1000 / RATE;
+            }
+            muse_spk_eq_process(&limited, pcm, FRAME, RATE);
+            if (frame >= RATE / FRAME) {
+                for (int i = 0; i < FRAME; i++) {
+                    if (abs(pcm[i]) > limited_peak) limited_peak = abs(pcm[i]);
+                }
+            }
+        }
+        bool invalid_ok;
+        cfg.band_db[0] = 7;
+        invalid_ok = muse_spk_eq_settings_ok(&cfg);
+        cfg.band_db[0] = 6;
+        cfg.boost_db = MUSE_SPK_EQ_MAX_BOOST_DB + 1;
+        bool invalid_boost_ok = muse_spk_eq_settings_ok(&cfg);
+        printf("eq %.1f %.1f %d %d blob=%d bad_blob=%d valid=%d invalid=%d invalid_boost=%d max_boost=%d\n",
+               sqrt(flat_sq / measured),
+               sqrt(boosted_sq / measured), peak, limited_peak, blob_ok, bad_blob_ok,
+               muse_spk_eq_settings_ok(&decoded), invalid_ok, invalid_boost_ok, MUSE_SPK_EQ_MAX_BOOST_DB);
+        return 0;
+    }
+    if (!strcmp(c, "bands")) {
+        static const double hz[MUSE_SPK_EQ_BANDS] = { 100, 300, 1000, 3000, 6000 };
+        double ratios[MUSE_SPK_EQ_BANDS];
+        muse_spk_eq_cfg_t cfg;
+        int16_t pcm[FRAME];
+        for (int band = 0; band < MUSE_SPK_EQ_BANDS; band++) {
+            muse_spk_eq_t eq = { 0 };
+            double phase = 0, flat_sq = 0;
+            size_t measured = 0;
+            muse_spk_eq_defaults(&cfg);
+            muse_spk_eq_preview(&cfg);
+            for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+                for (int i = 0; i < FRAME; i++) {
+                    pcm[i] = (int16_t)(2000 * sin(phase));
+                    phase += 2.0 * M_PI * hz[band] / RATE;
+                }
+                muse_spk_eq_process(&eq, pcm, FRAME, RATE);
+                if (frame >= RATE / FRAME) {
+                    for (int i = 0; i < FRAME; i++) flat_sq += (double)pcm[i] * pcm[i];
+                    measured += FRAME;
+                }
+            }
+            double flat_rms = sqrt(flat_sq / measured), band_sq = 0;
+            measured = 0;
+            memset(&eq, 0, sizeof(eq));
+            muse_spk_eq_defaults(&cfg);
+            cfg.band_db[band] = 6;
+            muse_spk_eq_preview(&cfg);
+            phase = 0;
+            for (int frame = 0; frame < RATE * 2 / FRAME; frame++) {
+                for (int i = 0; i < FRAME; i++) {
+                    pcm[i] = (int16_t)(2000 * sin(phase));
+                    phase += 2.0 * M_PI * hz[band] / RATE;
+                }
+                muse_spk_eq_process(&eq, pcm, FRAME, RATE);
+                if (frame >= RATE / FRAME) {
+                    for (int i = 0; i < FRAME; i++) band_sq += (double)pcm[i] * pcm[i];
+                    measured += FRAME;
+                }
+            }
+            ratios[band] = sqrt(band_sq / measured) / flat_rms;
+        }
+        printf("bands");
+        for (int i = 0; i < MUSE_SPK_EQ_BANDS; i++) printf(" %.3f", ratios[i]);
+        printf("\n");
+        return 0;
+    }
     if (!strcmp(c, "torture") && argc == 8) {  /* torture SEED  HPF THR RATIO MAKEUP CEIL: loud mixed signals, the peak */
         muse_spk_dsp_cfg_t cfg;
         cfg_from(&cfg, argv + 3);

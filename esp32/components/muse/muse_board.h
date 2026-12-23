@@ -135,6 +135,17 @@ typedef struct {
      * (muse_audio_write). The ESP-Mosaico (its volume curve tops at DAC -5
      * dB, the amp's clip). false: audio reaches the codec as it comes. */
     bool speaker_speech_chain;
+    /* Speech-chain HPF override: 0 uses saved settings, negative disables. */
+    int speaker_speech_hpf_hz;
+    /* Speech-chain threshold (<0) and makeup gain (>0) overrides; 0 uses saved settings. */
+    float speaker_speech_thr_db;
+    float speaker_speech_makeup_db;
+    /* A user-adjustable five-band EQ and extra gain through the speaker path. */
+    bool speaker_equalizer;
+    /* AW88298 boards that take mono PCM16 left-aligned in 32-bit I2S slots. */
+    bool speaker_32bit_mono;
+    /* PCM output gain in tenths: 10 is unity, 30 is 3.0x. */
+    int speaker_pcm_gain_x10;
     int avatar_px;          /* optional avatar canvas size; 0 uses the UI default */
 
     /* Power rails, buses, expanders. Runs first. */

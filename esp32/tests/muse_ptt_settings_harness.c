@@ -21,6 +21,8 @@
 
 static bool saved, value;
 static int commits, notices;
+static bool hands_saved;
+static uint8_t hands_value;
 /* Developer mode's key: stored only while it's on. */
 static bool dev_saved;
 static int closes;
@@ -47,6 +49,7 @@ esp_err_t nvs_get_u8(nvs_handle_t h,const char *key,uint8_t *v) {
     if(!strcmp(key,"volume") && vol_saved) { *v=vol_value; return ESP_OK; }
     if(!strcmp(key,"speaker") && spk_saved) { *v=spk_value; return ESP_OK; }
     if(!strcmp(key,"bright") && bright>=0) { *v=(uint8_t)bright; return ESP_OK; }
+    if(!strcmp(key,"hands_free") && hands_saved) { *v=hands_value; return ESP_OK; }
     return ESP_FAIL;
 }
 esp_err_t nvs_erase_key(nvs_handle_t h,const char *key) {
@@ -64,6 +67,7 @@ esp_err_t nvs_set_u8(nvs_handle_t h,const char *key,uint8_t v) {
     if(!strcmp(key,"volume")) { vol_saved=true; vol_value=v; ++vol_writes; return ESP_OK; }
     if(!strcmp(key,"speaker")) { spk_saved=true; spk_value=v; ++vol_writes; return ESP_OK; }
     if(!strcmp(key,"bright")) { bright=v; return ESP_OK; }
+    if(!strcmp(key,"hands_free")) { hands_saved=true; hands_value=v; return ESP_OK; }
     assert(!strcmp(key,"voice_notes")); saved=true; value=v; return ESP_OK;
 }
 esp_err_t nvs_commit(nvs_handle_t h) {
@@ -74,7 +78,11 @@ SemaphoreHandle_t xSemaphoreCreateMutex(void) { return (void *)1; }
 int xSemaphoreTake(SemaphoreHandle_t h, TickType_t t) { (void)h; (void)t; return 1; }   /* one thread here */
 int xSemaphoreGive(SemaphoreHandle_t h) { (void)h; return 1; }
 static void changed(muse_setting_t what) {
-    assert(what==MUSE_SETTING_VOICE_NOTES || what==MUSE_SETTING_DEVELOPER || what==MUSE_SETTING_SERVER);
+    assert(what==MUSE_SETTING_VOICE_NOTES
+#if CONFIG_MUSE_REALTIME_VOICE
+           || what==MUSE_SETTING_HANDS_FREE
+#endif
+           || what==MUSE_SETTING_DEVELOPER || what==MUSE_SETTING_SERVER);
     ++notices;
 }
 /* A boot's view: the RAM defaults again (a fresh process), the NVS as it was left. */
@@ -274,15 +282,25 @@ int main(int argc,char **argv) {
     assert(muse_settings_voice_notes()==(CONFIG_MUSE_BOARD_M5STACK_STOPWATCH && CONFIG_MUSE_REALTIME_VOICE));
     muse_settings_set_voice_notes(false);
     assert(!muse_settings_voice_notes() && !value && commits==2 && notices==2);
+    int base_commits = commits, base_notices = notices;
+#if CONFIG_MUSE_REALTIME_VOICE
+    assert(muse_settings_hands_free());
+    muse_settings_set_hands_free(false);
+    assert(!muse_settings_hands_free() && hands_saved && hands_value == 0);
+    muse_settings_set_hands_free(true);
+    assert(muse_settings_hands_free() && hands_saved && hands_value == 1);
+#endif
+    base_commits = commits;
+    base_notices = notices;
     /* Developer mode: off by default, kept across a restart, off again by
      * its switch (the key goes) or by a factory reset. */
     assert(!muse_settings_developer() && !dev_saved);
     muse_settings_set_developer(true);
-    assert(muse_settings_developer() && dev_saved && commits==3 && notices==3);
+    assert(muse_settings_developer() && dev_saved && commits==base_commits+1 && notices==base_notices+1);
     s.developer=false; /* a fresh boot */
     assert(muse_settings_init()==ESP_OK && muse_settings_developer());
     muse_settings_set_developer(false);
-    assert(!muse_settings_developer() && !dev_saved && commits==4 && notices==4);
+    assert(!muse_settings_developer() && !dev_saved && commits==base_commits+2 && notices==base_notices+2);
     s.developer=false;
     assert(muse_settings_init()==ESP_OK && !muse_settings_developer());
     muse_settings_set_developer(true);

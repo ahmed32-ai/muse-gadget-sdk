@@ -77,6 +77,8 @@
 #include "muse_voice_call_core.h"
 #include "muse_voice_call_priv.h"
 
+extern "C" __attribute__((weak)) bool muse_settings_hands_free(void) { return true; }
+
 static const char *TAG = "muse_call";
 
 #define CALL_IN_BYTES (MUSE_VC_MIC_RATE * 2 * 6)      /* 6 s of held audio while a PTT call connects */
@@ -1943,11 +1945,16 @@ extern "C" bool muse_voice_call_quit(int wait_ms)
 
 extern "C" bool muse_voice_call_ready(void)
 {
-    return s_inited && muse_chat_ready();
+    return muse_settings_hands_free() && s_inited && muse_chat_ready();
 }
 
 extern "C" void muse_voice_call_start(void)
 {
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (!muse_settings_hands_free()) {
+        return;
+    }
+#endif
 #if CONFIG_MUSE_APP_VIEW
     muse_app_view_preempt(MUSE_APP_STOP_CALL);
 #endif
@@ -1965,6 +1972,11 @@ extern "C" void muse_voice_call_start(void)
 
 extern "C" void muse_voice_call_start_ptt(void)
 {
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (!muse_settings_hands_free()) {
+        return;
+    }
+#endif
 #if CONFIG_MUSE_APP_VIEW
     muse_app_view_preempt(MUSE_APP_STOP_CALL);
 #endif

@@ -61,6 +61,10 @@
 #include "muse_passcode_ui.h"
 #include "muse_settings.h"
 #include "muse_spk_dsp.h"
+#if CONFIG_MUSE_REALTIME_VOICE
+#include "muse_voice_call.h"
+#include "muse_voice.h"
+#endif
 #if CONFIG_MUSE_AVATAR_SYNC
 #include "muse_avatar.h"
 #endif
@@ -339,6 +343,9 @@ static lv_obj_t *s_ble_sw, *s_ble_status;
 /* Sound page. */
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_notes_sw;
+#endif
+#if CONFIG_MUSE_REALTIME_VOICE
+static lv_obj_t *s_hands_free_sw;
 #endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
@@ -2153,6 +2160,17 @@ static void on_notes_sw(lv_event_t *e)
 }
 #endif
 
+#if CONFIG_MUSE_REALTIME_VOICE
+static void on_hands_free_sw(lv_event_t *e)
+{
+    bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
+    muse_settings_set_hands_free(on);
+    if (!on) {
+        muse_voice_call_end();
+    }
+}
+#endif
+
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 /* The listening opt-in, shared with wake.on and the quick menu, and persisted
  * by muse_wakeword_set_enabled. */
@@ -2348,6 +2366,10 @@ static void build_sound_page(lv_obj_t *tile)
     return;
 #endif
     s_sound = page(tile, "Sound", true, &list);
+#if CONFIG_MUSE_REALTIME_VOICE
+    s_hands_free_sw = switch_row(list, "Hands-free calls", muse_settings_hands_free(), on_hands_free_sw);
+    note(list, "Off: realtime voice calls cannot start; turn it back on to start calls again.");
+#endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
@@ -2413,6 +2435,11 @@ static void build_sound_page(lv_obj_t *tile)
 
 static void tick_sound(void)
 {
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (s_hands_free_sw) {
+        lv_obj_set_state(s_hands_free_sw, LV_STATE_CHECKED, muse_settings_hands_free());
+    }
+#endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     lv_obj_set_state(s_notes_sw, LV_STATE_CHECKED, muse_settings_voice_notes());
 #endif

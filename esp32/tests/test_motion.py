@@ -50,11 +50,16 @@ class MotionTests(unittest.TestCase):
         (tmp / "muse_board.h").write_text(
             '#pragma once\n#include "esp_err.h"\n#include "muse_motion_core.h"\n'
             'typedef struct { esp_err_t (*motion_enable)(bool); '
-            'esp_err_t (*motion_read)(muse_motion_sample_t *); void *mic_init; } muse_board_t;\n'
+            'esp_err_t (*motion_read)(muse_motion_sample_t *); void *mic_init; '
+            'bool speaker_speech_chain, speaker_equalizer; float speaker_dsp_hpf_hz; '
+            'int speaker_boost_db10, speaker_pcm_gain_x10; } muse_board_t;\n'
             'extern const muse_board_t *muse_board;\nbool muse_state_asleep(void);\n')
         # Copy verbatim so quoted board/settings includes resolve to the test
         # interfaces; classifier and driver compile directly from the tree.
         (tmp / "muse_motion.c").write_text((MUSE / "muse_motion.c").read_text())
+        board = (MUSE / "boards/board_waveshare_s3_18.c").read_text()
+        start = board.index("static esp_err_t motion_enable(")
+        (tmp / "s3_18_motion.inc").write_text(board[start:board.index("#endif", start)])
         audio = (MUSE / "muse_audio.c").read_text()
         (tmp / "motion_audio_write.inc").write_text(
             audio[audio.index("esp_err_t muse_audio_write_chained("):audio.index("float muse_audio_dbfs(")])

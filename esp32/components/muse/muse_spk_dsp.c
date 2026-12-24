@@ -25,6 +25,8 @@
 #include "freertos/FreeRTOS.h"
 #include "esp_log.h"
 #include "nvs.h"   /* the settings persist (>spk.dsp) */
+#elif defined(MUSE_SPK_DSP_TEST_NVS)
+#include "nvs.h"
 #endif
 
 #ifndef M_PI
@@ -294,11 +296,11 @@ void muse_spk_dsp_process(muse_spk_dsp_t *d, int16_t *pcm, size_t n)
                 d->z[s][j] = 0.0f;
             }
         }
-        for (int s = 0; s < MUSE_SPK_EQ_BANDS; s++) {
-            for (int j = 0; j < 2; j++) {
-                if (fabsf(d->eq_z[s][j]) < 1e-12f) {
-                    d->eq_z[s][j] = 0.0f;
-                }
+    }
+    for (int s = 0; s < MUSE_SPK_EQ_BANDS; s++) {
+        for (int j = 0; j < 2; j++) {
+            if (fabsf(d->eq_z[s][j]) < 1e-12f) {
+                d->eq_z[s][j] = 0.0f;
             }
         }
     }
@@ -331,6 +333,7 @@ static uint32_t s_gen = 2;
 static muse_spk_eq_cfg_t s_eq_cfg;
 static volatile bool s_eq_cfg_init;
 static uint32_t s_eq_gen = 2;
+static float s_default_hpf_hz;
 #ifdef ESP_PLATFORM
 static const char *TAG = "muse_spk_dsp";
 static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -394,7 +397,7 @@ bool muse_spk_dsp_blob_unpack(const uint8_t *blob, size_t len, muse_spk_dsp_cfg_
 
 static void load(muse_spk_dsp_cfg_t *c, bool *on)
 {
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(MUSE_SPK_DSP_TEST_NVS)
     nvs_handle_t h;
     if (nvs_open("muse_spk", NVS_READONLY, &h) != ESP_OK) {
         return;
@@ -416,7 +419,7 @@ static void load(muse_spk_dsp_cfg_t *c, bool *on)
 
 static void save(void)
 {
-#ifdef ESP_PLATFORM
+#if defined(ESP_PLATFORM) || defined(MUSE_SPK_DSP_TEST_NVS)
     uint8_t blob[MUSE_SPK_DSP_BLOB_LEN];
     CFG_LOCK();
     muse_spk_dsp_cfg_t cfg = s_cfg;
@@ -602,12 +605,24 @@ void muse_spk_eq_reset(muse_spk_eq_t *eq)
     }
 }
 
+void muse_spk_dsp_set_default_hpf(float hpf_hz)
+{
+    if (hpf_hz >= 50.0f && hpf_hz <= 4000.0f) {
+        CFG_LOCK();
+        s_default_hpf_hz = hpf_hz;
+        CFG_UNLOCK();
+    }
+}
+
 static void cfg_ready(void)
 {
     if (!s_cfg_init) {
         muse_spk_dsp_cfg_t c;
         bool on = true;
         muse_spk_dsp_defaults(&c);
+        if (s_default_hpf_hz > 0.0f) {
+            c.hpf_hz = s_default_hpf_hz;
+        }
         load(&c, &on);   /* outside the lock: NVS */
         CFG_LOCK();
         if (!s_cfg_init) {
@@ -659,43 +674,17 @@ void muse_spk_dsp_enable(bool on)
 
 void muse_spk_chain_run(muse_spk_chain_t *c, int16_t *pcm, size_t n, int rate)
 {
-    muse_spk_chain_run_with_tuning(c, pcm, n, rate, 0, 0, 0);
-}
-
-void muse_spk_chain_run_with_hpf(muse_spk_chain_t *c, int16_t *pcm, size_t n, int rate, int hpf_hz_override)
-{
-    muse_spk_chain_run_with_tuning(c, pcm, n, rate, hpf_hz_override, 0, 0);
-}
-
-void muse_spk_chain_run_with_tuning(muse_spk_chain_t *c, int16_t *pcm, size_t n, int rate, int hpf_hz_override,
-                                    float thr_db_override, float makeup_db_override)
-{
     muse_spk_dsp_cfg_t cfg;
     bool on;
     uint32_t gen;
     muse_spk_dsp_config(&cfg, &on, &gen);
-    if (hpf_hz_override < 0) {
-        cfg.hpf_hz = 0.0f;
-    } else if (hpf_hz_override > 0) {
-        cfg.hpf_hz = (float)hpf_hz_override;
-    }
-    if (thr_db_override < 0) {
-        cfg.thr_db = thr_db_override;
-    }
-    if (makeup_db_override > 0) {
-        cfg.makeup_db = makeup_db_override;
-    }
     if (!c->made || (on && !c->on)) {
         muse_spk_dsp_init(&c->d, &cfg, rate);   /* the first, or on again: afresh */
         c->made = true;
-    } else if ((gen != c->gen || hpf_hz_override != c->hpf_hz_override ||
-                thr_db_override != c->thr_db_override || makeup_db_override != c->makeup_db_override) && on) {
+    } else if (gen != c->gen && on) {
         muse_spk_dsp_retune(&c->d, &cfg);
     }
     c->gen = gen;
-    c->hpf_hz_override = hpf_hz_override;
-    c->thr_db_override = thr_db_override;
-    c->makeup_db_override = makeup_db_override;
     c->on = on;
     if (on) {
         muse_spk_dsp_process(&c->d, pcm, n);

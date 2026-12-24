@@ -22,28 +22,35 @@
  * - Servo power (VM_EN) on pin 0 of the base's PY32L020 IO expander (py32_init()).
  * - 2x Feetech SCS0009 serial bus servos (Yaw ID 1, Pitch ID 2) over UART1 (1 Mbps,
  *   GPIO 6 TX, GPIO 7 RX), with safe pitch limits and runtime stall protection.
- * - 12x WS2812C RGB LEDs driven by the base PY32L020 MCU at I2C address 0x6F.
+ * - 12x WS2812C RGB LEDs (two rows of 6) driven by the base PY32L020 MCU at I2C address 0x6F, powered from the
+ *   CoreS3's 5 V bus (body_power_on()).
  * The pitch stall protection (pitch_check_stall()) is adapted from M5Stack's
  * firmware/main/hal/hal_servo.cpp at 28b9f0c8; its MIT notice is retained in
  * devices/licenses/StackChan.txt.
  */
 
 #include "bsp/esp-bsp.h"
+#include "bsp/touch.h"   /* bsp_touch_new(): esp-bsp.h doesn't include it */
 #include "esp_check.h"
+#include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "muse_board.h"
+#include "muse_lcd_touch_read.h"
 #include "muse_audio.h"
+#include "muse_battery_policy.h"   /* MUSE_BATTERY_SHUTDOWN_HYSTERESIS_PCT: the low-battery cut's own check */
 #include "muse_mem.h"
 #include "muse_pmu.h"
 #include "muse_state.h"
@@ -51,6 +58,12 @@
 #define TAG "stackchan"
 
 #define PMU_KEY_EVERY 2         /* poll the PMU over I2C every 20 ms */
+/* A press is reported within this long of its start (muse_board_t.poll_buttons), 250 ms as pairing's settle
+ * time was (pairing now orders a press by where the key was last seen up, muse_pmu_poll_key): one latched longer
+ * ago, the input task held up meanwhile, is no press made now. A press is reported only while, with its read, its
+ * clear and the hold-off update all done, no longer than this has passed since the last complete read began; an
+ * edge read later may be older, and counts for no press. */
+#define KEY_FRESH_MS 250
 
 /* Servo UART settings (matches M5Stack StackChan hal_servo.cpp: UART1, 1 Mbps, TX=G6, RX=G7) */
 #define SCS_UART_NUM           UART_NUM_1
@@ -75,6 +88,9 @@
 #define PITCH_CENTER           690
 #define PITCH_MIN              636
 #define PITCH_MAX              880
+
+/* Idle settles in the center for this many motion loops (40 ms each, ~1.4 s) before it lets go of torque */
+#define IDLE_SETTLE_LOOPS      35
 
 /* Feetech SCSCL registers & instructions */
 #define SCS_INST_READ          0x02
@@ -111,6 +127,9 @@
 #define PY32_BOOT_RETRY_MS     150
 
 #define MOTION_STOP_WAIT_MS    500   /* power_off's wait for the motion task: its start-up centring and a loop */
+/* Low-battery shutdown by the AXP2101's gauge: strictly below this, on
+ * battery, for MUSE_BATTERY_SHUTDOWN_READINGS good readings in a row. */
+#define BATTERY_OFF_BELOW_PCT  5
 
 typedef struct {
     int runtime_min;
@@ -128,10 +147,33 @@ static bool s_pmu = false;
 static bool s_servos_ready = false;
 static i2c_master_dev_handle_t s_py32_dev = NULL;
 static TaskHandle_t s_motion_task = NULL;
-/* power_off asks the motion task to stop (s_motion_stop) and waits until it
- * has (s_motion_stopped): the servo bus and the base's LEDs then have one
- * writer, power_off. */
-static volatile bool s_motion_stop, s_motion_stopped;
+/* A power-off asks the motion task to stop with one word, s_motion_req: 0
+ * for none, else that request's own generation (s_motion_gen, never 0). The
+ * task acknowledges the exact word it loaded as it parks (s_motion_ack) and
+ * stays parked while the word isn't 0: the servo bus and the base's LEDs then
+ * have one writer, the power-off. The acknowledgement is the task's, between
+ * its writes; it says nothing of where the servos physically are. */
+static atomic_uint s_motion_req, s_motion_ack;
+/* The request word whose power-off released torque and turned the LEDs off:
+ * the motion task takes those as off only for the word it parked on. */
+static atomic_uint s_motion_released;
+static unsigned s_motion_gen;   /* the power-offs' (input task) */
+/* The power key's reads (input task). s_keys_stale: the PMU's key latch
+ * holds edges of unknown age until stale_keys_drain() empties it
+ * (muse_board_t.keys_stale, a failed read or one too long after the last).
+ * s_key_read_us: when the last complete read (read, and cleared) began;
+ * 0: none yet. s_press_due_us: a press that read latched and held back for
+ * the next (muse_pmu_key_press_due): when the read before it began, where
+ * that press's age runs from; 0: none. s_stale_release_sent: a release
+ * reported since it went stale. */
+static bool s_keys_stale, s_stale_release_sent;
+static int64_t s_key_read_us, s_press_due_us;
+/* The PMU's hold-to-off follows the power key (key_hold_sync()):
+ * s_hold_wanted, off while PWR is down (a talk can outlast it) and on while
+ * it's up; s_hold_applied, what the PMU last took: 1 on, 0 off, -1 not known
+ * (a write that failed, or none yet). */
+static bool s_hold_wanted = true;
+static int s_hold_applied = -1;
 static pitch_stall_t s_pitch_stall = {
     .runtime_min = PITCH_MIN,
     .runtime_max = PITCH_MAX,
@@ -302,8 +344,9 @@ static void pitch_stall_reset(void)
     s_pitch_stall.confirm_count = 0;
 }
 
-/* Check pitch servo feedback for mechanical stall; returns true if stalled and held in place. */
-static bool pitch_check_stall(int target_raw_pos)
+/* Check pitch servo feedback for mechanical stall; returns true if stalled and held in place, with *goal then
+ * the position it holds. */
+static bool pitch_check_stall(int *goal)
 {
     int current_pos = 0, load_abs = 0, current_abs = 0;
     /* Only a position inside the fixed window can become a limit, as in the
@@ -315,7 +358,7 @@ static bool pitch_check_stall(int target_raw_pos)
         return false;
     }
 
-    int target_delta = target_raw_pos - current_pos;
+    int target_delta = *goal - current_pos;
     if (abs(target_delta) < STALL_MIN_TARGET_DELTA_RAW) {
         pitch_stall_reset();
         return false;
@@ -348,13 +391,23 @@ static bool pitch_check_stall(int target_raw_pos)
         return false;
     }
 
+    /* The newest stall wins: the limit on its side moves to where it holds, and a limit on the other side
+     * that this contradicts goes back to the fixed window's. The two never cross, so they can't clamp a held
+     * goal back and forth. */
     if (dir > 0 && current_pos < s_pitch_stall.runtime_max) {
         s_pitch_stall.runtime_max = current_pos;
+        if (s_pitch_stall.runtime_min > current_pos) {
+            s_pitch_stall.runtime_min = PITCH_MIN;
+        }
     } else if (dir < 0 && current_pos > s_pitch_stall.runtime_min) {
         s_pitch_stall.runtime_min = current_pos;
+        if (s_pitch_stall.runtime_max < current_pos) {
+            s_pitch_stall.runtime_max = PITCH_MAX;
+        }
     }
     pitch_stall_reset();
     scs_write_pos(SERVO_ID_PITCH, (uint16_t)current_pos, 20, 0);
+    *goal = current_pos;
     ESP_LOGW(TAG, "Pitch stall detected at raw=%d (dir=%d, cur=%d, load=%d); clamped to [%d, %d]",
              current_pos, dir, current_abs, load_abs,
              s_pitch_stall.runtime_min, s_pitch_stall.runtime_max);
@@ -407,6 +460,271 @@ static void py32_set_bit(uint8_t reg, uint8_t mask, bool high)
 }
 
 static void stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b);
+
+/* -------------------------------------------------------------------------
+ * The body's 5 V
+ * ------------------------------------------------------------------------- */
+
+/* The body's LEDs run on the CoreS3's 5 V bus: its SY7088 boost (BUS_5V, enabled by the AW9523's P1_7) switched
+ * onto the M-Bus 5 V (P0_1). M5Stack's StackChan docs: "the BUS side also requires BOOST_EN and BUS_OUT_EN to provide
+ * 5 V" for the light bar, and M5Stack's own firmwares turn both on. The BSP's AW9523 driver resets the expander on
+ * its first use, every output low, and only raises the pins of the features asked of it, so both stay off unless
+ * turned on here. The sequence is M5Stack's (esphome-yaml examples/kit/stackchan-bsp.factory.yaml, bus_power_on):
+ * the boost first, then eight short pulses of the switch that precharge the body's capacitance, then the switch on
+ * for good. The bus is a capacitive load, and a converter's under-voltage meanwhile would latch the AXP2101 off until
+ * the power key: its DCDC under-voltage power-off (REG 23H bits 4:0) is held off for the switch-on. M5Stack's script
+ * leaves it off; here it is put back on after (bits 4:0 to their power-on value, whatever an interrupted earlier
+ * switch-on or another firmware left, which goes back first). The hold-off, the restore, the boost and the switch's
+ * close and open are read back from the chips; the pulses go by their writes' status. M5Stack's pulses are I2C writes
+ * at 100 kHz, each on about 0.3 ms plus its delay; these are at 400 kHz, so BODY_PULSE_BASE_US adds about the
+ * difference. */
+#define BODY_BOOST_EN          IO_EXPANDER_PIN_NUM_15   /* AW9523 P1_7: the SY7088 boost (BUS_5V) */
+#define BODY_BUS_OUT_EN        IO_EXPANDER_PIN_NUM_1    /* AW9523 P0_1: BUS_5V onto the M-Bus 5 V, the body's */
+#define BODY_PULSE_BASE_US     160
+#define BODY_PULSE_TIMEOUT_MS  10     /* a pulse's write: a stuck one ends the precharge, not after the driver's 1 s */
+#define BODY_RECOVER_US        1000000   /* a failed roll-back or restore, asked again this long (plus timeouts) */
+#define BODY_RECOVER_MS        50        /* ... this far apart: a short I2C outage passes */
+#define AW9523_I2C_ADDR        0x58
+#define AW9523_REG_OUTPUT_P0   0x02   /* P1's at 0x03 */
+#define AXP2101_I2C_ADDR       0x34
+#define AXP2101_REG_DC_OVP_UVP 0x23
+#define AXP2101_DC_UVP_OFF     0x1F   /* bits 4:0: power off on a DCDC1-5 under-voltage (all set at power-on) */
+
+static i2c_master_dev_handle_t body_dev(uint8_t addr)
+{
+    const i2c_device_config_t cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = addr,
+        .scl_speed_hz = 400000,
+    };
+    i2c_master_dev_handle_t dev = NULL;
+    return i2c_master_bus_add_device(bsp_i2c_get_handle(), &cfg, &dev) == ESP_OK ? dev : NULL;
+}
+
+static esp_err_t body_reg_read(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t *val)
+{
+    return i2c_master_transmit_receive(dev, &reg, 1, val, 1, 50);
+}
+
+/* REG 23H, three reads at most: whether one came back. */
+static bool axp2101_uvp_read(i2c_master_dev_handle_t pmu, uint8_t *val)
+{
+    for (int i = 0; i < 3; i++) {
+        if (body_reg_read(pmu, AXP2101_REG_DC_OVP_UVP, val) == ESP_OK) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Sets REG 23H to val, up to three tries, each read back: whether it holds val (a write that reports a failure may
+ * still have landed, so the read decides). */
+static bool axp2101_uvp_set(i2c_master_dev_handle_t pmu, uint8_t val)
+{
+    for (int i = 0; i < 3; i++) {
+        uint8_t buf[2] = { AXP2101_REG_DC_OVP_UVP, val }, now;
+        (void)i2c_master_transmit(pmu, buf, sizeof(buf), 50);
+        if (body_reg_read(pmu, AXP2101_REG_DC_OVP_UVP, &now) == ESP_OK && now == val) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Writes pin's level to the chip through the BSP driver's own register writer, from its copy of the outputs: it
+ * always writes (esp_io_expander_set_level() skips a write its copy says is done, and a write that landed but
+ * reported a failure leaves that copy wrong), and the driver updates its copy when the write succeeds. Every write
+ * but the switch's own closing one opens the switch, whatever the copy says, so a stale copy can't close it. */
+static esp_err_t body_pin_write(esp_io_expander_handle_t io, uint32_t pin, bool level)
+{
+    uint32_t out;
+    esp_err_t err = io->read_output_reg(io, &out);
+    if (err == ESP_OK) {
+        out = level ? (out | pin) : (out & ~pin);
+        if (pin != BODY_BUS_OUT_EN || !level) {
+            out &= ~(uint32_t)BODY_BUS_OUT_EN;
+        }
+        err = io->write_output_reg(io, out);
+    }
+    return err;
+}
+
+/* Whether the chip's own output latch holds level for pin (a failed read is asked again, three reads at most). */
+static bool body_pin_is(i2c_master_dev_handle_t aw, uint32_t pin, bool level)
+{
+    uint8_t reg = pin < 0x100 ? AW9523_REG_OUTPUT_P0 : AW9523_REG_OUTPUT_P0 + 1;
+    uint8_t bit = (uint8_t)(pin < 0x100 ? pin : pin >> 8), latch;
+    for (int i = 0; i < 3; i++) {
+        if (body_reg_read(aw, reg, &latch) == ESP_OK) {
+            return !!(latch & bit) == level;
+        }
+    }
+    return false;
+}
+
+/* Sets pin to level and confirms it, up to three tries: done when the write succeeded (the driver's copy holds
+ * level) and the chip's latch shows it. It never writes the other level. */
+static bool body_pin_set(esp_io_expander_handle_t io, i2c_master_dev_handle_t aw, uint32_t pin, bool level)
+{
+    for (int i = 0; i < 3; i++) {
+        if (body_pin_write(io, pin, level) == ESP_OK && body_pin_is(aw, pin, level)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The body's 5 V off, the bus switch and then the boost: whether that's confirmed. Confirmed once the boost's
+ * write succeeded and its latch reads off (that write opened the switch too, in the driver's copy and on the chip)
+ * and the switch's latch reads open. */
+static bool body_off(esp_io_expander_handle_t io, i2c_master_dev_handle_t aw)
+{
+    (void)body_pin_set(io, aw, BODY_BUS_OUT_EN, false);
+    return body_pin_set(io, aw, BODY_BOOST_EN, false) && body_pin_is(aw, BODY_BUS_OUT_EN, false);
+}
+
+/* One precharge pulse of the switch, written straight to P0 on this board's own handle with a short timeout: the
+ * BSP driver's copy never holds the switch closed from a pulse, and a stuck write ends the precharge at once.
+ * p0 is P0 as the driver's copy has it, the switch open. Whether both edges went out. */
+static bool body_pulse(i2c_master_dev_handle_t aw, uint8_t p0, uint32_t on_us)
+{
+    uint8_t buf[2] = { AW9523_REG_OUTPUT_P0, (uint8_t)(p0 | BODY_BUS_OUT_EN) };
+    bool ok = i2c_master_transmit(aw, buf, sizeof(buf), BODY_PULSE_TIMEOUT_MS) == ESP_OK;
+    if (ok) {
+        esp_rom_delay_us(on_us);   /* a failed edge opens again at once (it may have landed) */
+    }
+    buf[1] = p0;
+    bool open = i2c_master_transmit(aw, buf, sizeof(buf), BODY_PULSE_TIMEOUT_MS) == ESP_OK;
+    return ok && open;
+}
+
+typedef enum {
+    BODY_POWER_OFF,       /* off: never switched on, or confirmed off again, with the protection on */
+    BODY_POWER_ON,        /* on, with the AXP2101's protection confirmed back */
+    BODY_POWER_UNKNOWN,   /* not confirmed off, or the protection not confirmed back */
+} body_power_t;
+
+/* A roll-back or restore that failed, asked again until it's confirmed or BODY_RECOVER_US is up: the protection
+ * first, then the switch-off (io NULL: only the protection). Whether both are confirmed. */
+static bool body_recover(esp_io_expander_handle_t io, i2c_master_dev_handle_t aw, i2c_master_dev_handle_t pmu,
+                         uint8_t want, bool *off, bool *restored)
+{
+    int64_t until = esp_timer_get_time() + BODY_RECOVER_US;
+    while ((!*off || !*restored) && esp_timer_get_time() < until) {
+        vTaskDelay(pdMS_TO_TICKS(BODY_RECOVER_MS));
+        *restored = *restored || axp2101_uvp_set(pmu, want);
+        *off = *off || (io && body_off(io, aw));
+    }
+    return *off && *restored;
+}
+
+static body_power_t body_power_on_with(i2c_master_dev_handle_t pmu, i2c_master_dev_handle_t aw)
+{
+    uint8_t uvp = 0;
+    if (!pmu || !axp2101_uvp_read(pmu, &uvp)) {
+        /* Not known to be on (an interrupted earlier switch-on leaves it off): the bus isn't switched on, and
+         * nothing drives the body. */
+        ESP_LOGE(TAG, "the AXP2101 can't be read: its DCDC under-voltage power-off isn't known to be on");
+        return BODY_POWER_UNKNOWN;
+    }
+    uint8_t want = (uint8_t)(uvp | AXP2101_DC_UVP_OFF);   /* what goes back: the protection on */
+    bool off = true, restored = true;
+    if (uvp != want) {
+        /* Left off (an interrupted earlier switch-on, or another firmware): back on first, whatever comes next. */
+        ESP_LOGW(TAG, "the AXP2101's DCDC under-voltage power-off was off (REG 23H 0x%02x): it goes back on", uvp);
+        restored = axp2101_uvp_set(pmu, want);
+        if (!restored && !body_recover(NULL, aw, pmu, want, &off, &restored)) {
+            ESP_LOGE(TAG, "the AXP2101's DCDC under-voltage power-off not confirmed back (REG 23H 0x%02x)", want);
+            return BODY_POWER_UNKNOWN;
+        }
+    }
+    /* The BSP's expander, reset on its first use, only now: the protection is known on. (A failed reset doesn't
+     * come back here: the BSP's error check, on in this profile, stops the firmware, as it would at the display's
+     * start.) */
+    esp_io_expander_handle_t io = bsp_io_expander_init();
+    if (!io || !aw) {
+        ESP_LOGW(TAG, "IO expander unavailable: the body's 5 V, and its LEDs, stay off");
+        return BODY_POWER_OFF;
+    }
+    bool held = axp2101_uvp_set(pmu, (uint8_t)(want & ~AXP2101_DC_UVP_OFF)), on = false;
+    uint32_t out = 0;
+    if (!held) {
+        /* Without the hold-off a dip as the bus switches on could power the robot off: the bus is left off. */
+        ESP_LOGW(TAG, "the AXP2101's under-voltage power-off not held off: the body's 5 V, and its LEDs, stay off");
+    } else if (esp_io_expander_set_dir(io, BODY_BOOST_EN | BODY_BUS_OUT_EN, IO_EXPANDER_OUTPUT) == ESP_OK &&
+               body_pin_set(io, aw, BODY_BUS_OUT_EN, false) && body_pin_set(io, aw, BODY_BOOST_EN, true) &&
+               io->read_output_reg(io, &out) == ESP_OK) {
+        /* The switch open and the boost on, both read back: it settles, the pulses precharge the body, and the
+         * switch closes only while the boost still reads on (never written low here, so never restarted). */
+        vTaskDelay(pdMS_TO_TICKS(50));
+        on = true;
+        for (int pulse = 0; pulse < 8 && on; pulse++) {
+            on = body_pulse(aw, (uint8_t)(out & 0xFF), BODY_PULSE_BASE_US + (uint32_t)pulse * 16);
+            if (on) {
+                esp_rom_delay_us(1000);
+            }
+        }
+        on = on && body_pin_is(aw, BODY_BOOST_EN, true) && body_pin_set(io, aw, BODY_BUS_OUT_EN, true);
+    }
+    if (held && !on) {
+        off = body_off(io, aw);
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));   /* the bus settles before the protection comes back */
+    restored = axp2101_uvp_set(pmu, want);
+    if (on && !restored) {
+        /* The body counts as on only with the protection confirmed back: off again. */
+        off = body_off(io, aw);
+        on = false;
+    }
+    (void)body_recover(io, aw, pmu, want, &off, &restored);
+    if (!off) {
+        ESP_LOGE(TAG, "the body's 5 V switch-off not confirmed");
+    }
+    if (!restored) {
+        ESP_LOGE(TAG, "the AXP2101's DCDC under-voltage power-off not confirmed back (REG 23H 0x%02x)", want);
+    }
+    if (on) {
+        ESP_LOGI(TAG, "the body's 5 V on (boost and bus switch read back on; REG 23H back to 0x%02x)", want);
+        return BODY_POWER_ON;
+    }
+    if (held && off) {
+        ESP_LOGW(TAG, "the body's 5 V not switched on: the LEDs stay off");
+    }
+    return off && restored ? BODY_POWER_OFF : BODY_POWER_UNKNOWN;
+}
+
+static body_power_t body_power_on(void)
+{
+    i2c_master_dev_handle_t pmu = body_dev(AXP2101_I2C_ADDR), aw = body_dev(AW9523_I2C_ADDR);
+    body_power_t state = body_power_on_with(pmu, aw);
+    if (pmu) {
+        i2c_master_bus_rm_device(pmu);
+    }
+    if (aw) {
+        i2c_master_bus_rm_device(aw);
+    }
+    return state;
+}
+
+/* The body's 5 V off again, the protection already back (no body answered): whether that's confirmed, asked again
+ * for BODY_RECOVER_US. Without a handle for the latches, the driver is still told both pins off, unconfirmed. */
+static bool body_power_off(void)
+{
+    esp_io_expander_handle_t io = bsp_io_expander_init();
+    i2c_master_dev_handle_t aw = body_dev(AW9523_I2C_ADDR);
+    bool off = false;
+    if (!aw) {
+        (void)body_pin_write(io, BODY_BUS_OUT_EN, false);
+        (void)body_pin_write(io, BODY_BOOST_EN, false);
+    } else {
+        int64_t until = esp_timer_get_time() + BODY_RECOVER_US;
+        while (!(off = body_off(io, aw)) && esp_timer_get_time() < until) {
+            vTaskDelay(pdMS_TO_TICKS(BODY_RECOVER_MS));
+        }
+        i2c_master_bus_rm_device(aw);
+    }
+    return off;
+}
 
 static void py32_init(i2c_master_bus_handle_t bus)
 {
@@ -481,6 +799,22 @@ static void stackchan_set_leds_rgb(uint8_t r, uint8_t g, uint8_t b)
     py32_write_reg8(PY32_REG_LED_CFG, (PY32_LED_COUNT & 0x3F) | (1 << 6));
 }
 
+/* Between the motion task's writes: parked while a power-off holds the servo
+ * bus and the LEDs (s_motion_req). It acknowledges each request word it loads
+ * and goes on only once the word is 0. Returns the last word it parked on;
+ * 0: it didn't park. */
+static unsigned motion_park(void)
+{
+    unsigned req = atomic_load(&s_motion_req), parked = 0;
+    while (req) {
+        parked = req;
+        atomic_store(&s_motion_ack, req);   /* this word, the one it parks on */
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   /* the power-off writes now; it wakes us if it fails */
+        req = atomic_load(&s_motion_req);
+    }
+    return parked;
+}
+
 /* -------------------------------------------------------------------------
  * Background Motion & Expressive State Animation Task
  * ------------------------------------------------------------------------- */
@@ -496,29 +830,38 @@ static void stackchan_motion_task(void *arg)
     scs_set_torque(SERVO_ID_PITCH, true);
     scs_write_pos(SERVO_ID_YAW, YAW_CENTER, 60, 0);
     scs_write_pos(SERVO_ID_PITCH, PITCH_CENTER, 60, 0);
-    stackchan_set_leds_rgb(0, 30, 45);
+    muse_power_t power0 = muse_state_power();   /* the start-up colour on USB, or on a battery known not to be low */
+    if (power0.usb || (power0.battery_pct > 20 && (power0.battery_mv <= 0 || power0.battery_mv > 3500))) {
+        stackchan_set_leds_rgb(0, 30, 45);
+    }
 
     uint32_t tick = 0;
     muse_mode_t prev_mode = MUSE_MODE_BOOT;
     bool torque_active = true;
     uint32_t idle_settle_ticks = 0;
     bool quiet = false;   /* asleep or off: torque and LEDs off, and nothing written */
+    bool low_pct = false;   /* the last percentage's verdict (20 % or less), kept across a reading without one */
+    int sent_yaw = YAW_CENTER, sent_pitch = PITCH_CENTER;   /* the goals last sent (the centring above) */
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(40)); /* 25 Hz loop */
-        if (s_motion_stop) {
-            s_motion_stopped = true;
-            while (s_motion_stop) {
-                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);   /* power_off writes now; it wakes us if it fails */
-            }
-            s_motion_stopped = false;
-            quiet = true;   /* power_off released torque and turned the LEDs off */
+        unsigned parked = motion_park();
+        if (parked && atomic_load(&s_motion_released) == parked) {
+            quiet = true;   /* the power-off released torque and turned the LEDs off */
             torque_active = false;
-        }
+        }   /* else nothing was written for it: the task's own state stands */
         tick++;
 
         float secs_in_mode = 0.0f;
         muse_mode_t mode = muse_state_mode(&secs_in_mode);
+
+        /* Check battery power on every loop, asleep or not, so a low percentage read while the screen is
+         * dark still keeps torque off when it wakes. */
+        muse_power_t power = muse_state_power();
+        bool on_battery = !power.usb;
+        if (!on_battery || power.battery_pct >= 0) {
+            low_pct = on_battery && power.battery_pct <= 20;
+        }   /* else no percentage (the gauge off, or its control unread): the last one's verdict stands */
 
         /* Asleep (the screen dark) or powered off: torque and LEDs off once,
          * then no servo or LED writes until it wakes. */
@@ -538,11 +881,8 @@ static void stackchan_motion_task(void *arg)
         float level = muse_state_level();
         float t = (float)(esp_timer_get_time() % 31415926) / 1000000.0f;
 
-        /* Check battery power */
-        muse_power_t power = muse_state_power();
-        bool on_battery = !power.usb;
-        bool low_battery = on_battery && ((power.battery_pct >= 0 && power.battery_pct <= 20) ||
-                                          (power.battery_mv > 0 && power.battery_mv <= 3500));
+        bool low_battery = on_battery && (low_pct || (power.battery_mv > 0 && power.battery_mv <= 3500));
+        bool unread = on_battery && power.battery_pct < 0 && power.battery_mv <= 0;   /* no reading yet */
 
         /* Low battery safety guard: release servo torque and turn off LEDs to protect battery cell */
         if (low_battery && torque_active) {
@@ -579,34 +919,32 @@ static void stackchan_motion_task(void *arg)
             target_yaw = YAW_CENTER;
             target_pitch = PITCH_CENTER;
             float pulse = 0.5f + 0.5f * sinf(t * 4.0f);
-            stackchan_set_leds_rgb((uint8_t)(40 * pulse), (uint8_t)(30 * pulse), (uint8_t)(5 * pulse));
+            if (low_battery || unread) {
+                stackchan_set_leds_rgb(0, 0, 0);   /* dark, as in the other modes (idle darkens only as torque goes) */
+            } else {
+                stackchan_set_leds_rgb((uint8_t)(40 * pulse), (uint8_t)(30 * pulse), (uint8_t)(5 * pulse));
+            }
             break;
         }
 
         case MUSE_MODE_IDLE: {
             target_pitch = PITCH_CENTER;
             target_yaw = YAW_CENTER;
-            idle_settle_ticks++;
+            bool settle = false;   /* this loop ends the settle */
+            if (idle_settle_ticks <= IDLE_SETTLE_LOOPS) {
+                settle = ++idle_settle_ticks > IDLE_SETTLE_LOOPS;   /* it stops one past the settle: no wrap */
+            }
 
-            /* After 35 ticks (~1.4s) settled in center: release servo torque and turn off LEDs (saves ~500mA!) */
-            if (idle_settle_ticks > 35 && torque_active) {
+            /* Settled in center after IDLE_SETTLE_LOOPS (~1.4s): release servo torque if it's on (saves ~500mA!)
+             * and turn off the LEDs once either way. The head then stays still until the mode leaves idle. */
+            if (idle_settle_ticks > IDLE_SETTLE_LOOPS && torque_active) {
                 scs_set_torque(SERVO_ID_YAW, false);
                 scs_set_torque(SERVO_ID_PITCH, false);
                 pitch_stall_reset();
                 torque_active = false;
-                stackchan_set_leds_rgb(0, 0, 0); /* LEDs off in idle saves ~80mA */
             }
-
-            /* On USB power only, do a subtle glance once every 30 seconds */
-            if (power.usb && idle_settle_ticks > 750) { /* 750 * 40ms = 30s */
-                idle_settle_ticks = 0;
-                scs_set_torque(SERVO_ID_YAW, true);
-                scs_set_torque(SERVO_ID_PITCH, true);
-                pitch_stall_reset();
-                torque_active = true;
-                int glance = (tick / 750 % 2 == 0) ? 55 : -55;
-                target_yaw = YAW_CENTER + glance;
-                target_pitch = PITCH_CENTER + 15;
+            if (settle) {
+                stackchan_set_leds_rgb(0, 0, 0); /* LEDs off in idle saves ~80mA */
             }
             break;
         }
@@ -616,10 +954,10 @@ static void stackchan_motion_task(void *arg)
                 stackchan_set_leds_rgb(0, 0, 0);
                 break;
             }
-            /* Attentive posture: tilt head slightly up towards user (higher raw = tilt up) */
-            float attentive_nod = sinf(t * 2.5f) * 6.0f;
-            target_pitch = PITCH_CENTER + 25 + (int)attentive_nod;
-            target_yaw = YAW_CENTER;
+            /* No tilt or nod: the goals last sent stay (a move already under way finishes). PWR and the screen
+             * are on the head, so this helps a held press stay under the finger. */
+            target_yaw = sent_yaw;
+            target_pitch = sent_pitch;
 
             /* Soft glowing blue LEDs indicating active listening */
             float pulse = 0.6f + 0.4f * sinf(t * 3.5f);
@@ -675,9 +1013,11 @@ static void stackchan_motion_task(void *arg)
         /* Update servo positions smoothly only when torque is active and not low battery */
         if (torque_active && !low_battery && (tick % 2 == 0)) {
             scs_write_pos(SERVO_ID_YAW, (uint16_t)target_yaw, 35, 0);
-            if (!pitch_check_stall(target_pitch)) {
+            if (!pitch_check_stall(&target_pitch)) {
                 scs_write_pos(SERVO_ID_PITCH, (uint16_t)target_pitch, 35, 0);
             }
+            sent_yaw = target_yaw;
+            sent_pitch = target_pitch;   /* what went out: the goal, or a stall's hold */
         }
     }
 }
@@ -685,6 +1025,8 @@ static void stackchan_motion_task(void *arg)
 /* -------------------------------------------------------------------------
  * Muse Board Interface Implementation
  * ------------------------------------------------------------------------- */
+
+static void key_hold_sync(void);
 
 static esp_err_t init(void)
 {
@@ -696,11 +1038,31 @@ static esp_err_t init(void)
         ESP_LOGW(TAG, "PMU unavailable (%s): no talk button or battery status", esp_err_to_name(err));
     } else {
         s_pmu = true;
-        (void)muse_pmu_set_key_shutdown(true);
+        key_hold_sync();   /* the hold-to-off on (PWR up); a write that fails is tried again from the first read */
     }
 
-    /* Initialize PY32L020 Base IO Expander & WS2812C LEDs (with boot retry) */
-    py32_init(bsp_i2c_get_handle());
+    /* The body's 5 V, which its LEDs run on, then the PY32L020 IO expander that drives them (with boot retry): with no
+     * body answering the bus goes off again. With the body's power not confirmed (its 5 V not confirmed off, or the
+     * AXP2101's protection not confirmed on), nothing this boot drives the body: the CoreS3's screen and voice carry
+     * on. */
+    body_power_t body = body_power_on();
+    if (body != BODY_POWER_UNKNOWN) {
+        py32_init(bsp_i2c_get_handle());
+        if (body == BODY_POWER_ON && !s_py32_dev && !body_power_off()) {
+            ESP_LOGE(TAG, "no body answered, and the 5 V bus's switch-off wasn't confirmed");
+            body = BODY_POWER_UNKNOWN;
+        }
+    }
+    if (body == BODY_POWER_UNKNOWN) {
+        /* The servos are still told to let go (their UART puts no load on the bus): the PY32 keeps the servo power
+         * an earlier boot left across a CoreS3 restart, and nothing else this boot would release their torque. */
+        scs_uart_init();
+        scs_set_torque(SERVO_ID_YAW, false);
+        scs_set_torque(SERVO_ID_PITCH, false);
+        ESP_LOGE(TAG, "the body's power couldn't be confirmed: the servos are told to let go and nothing else drives "
+                      "the body this boot (the LEDs stay as they were)");
+        return ESP_OK;
+    }
 
     /* Initialize Servos UART (1 Mbps, GPIO 6 TX / GPIO 7 RX) */
     scs_uart_init();
@@ -717,23 +1079,59 @@ static esp_err_t init(void)
     return ESP_OK;
 }
 
+/* LVGL's read of the BSP's touch panel (muse_lcd_indev_read: a failed read is no lift and no release). */
+static esp_lcd_touch_handle_t s_touch;
+
+static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    muse_lcd_indev_read(s_touch, data);
+}
+
+/* The steps of the BSP's bsp_display_start_with_config(), through its public
+ * calls, so the board holds the touch panel's handle for touch_read. Two
+ * 6.4 KB internal DMA buffers, not the BSP's default full-height one; its
+ * LVGL port supplies byte swapping and the panel/touch orientation. */
 static lv_display_t *display_start(lv_indev_t **touch)
 {
-    bsp_display_cfg_t cfg = {
-        .lvgl_port_cfg = ESP_LVGL_PORT_INIT_CONFIG(),
-        .buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
-        .double_buffer = true,
-        .flags = { .buff_dma = true, .buff_spiram = false },
-    };
-    cfg.lvgl_port_cfg.task_affinity = MUSE_UI_CORE;
-    cfg.lvgl_port_cfg.task_priority = MUSE_UI_PRIORITY;
-    cfg.lvgl_port_cfg.task_stack = 10240;
-    lv_display_t *disp = bsp_display_start_with_config(&cfg);
-    if (!disp) {
+    lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    port_cfg.task_affinity = MUSE_UI_CORE;
+    port_cfg.task_priority = MUSE_UI_PRIORITY;
+    port_cfg.task_stack = 10240;
+    if (lvgl_port_init(&port_cfg) != ESP_OK) {
         return NULL;
     }
-    *touch = bsp_display_get_input_dev();
-    return *touch ? disp : NULL;
+    esp_lcd_panel_handle_t panel;
+    esp_lcd_panel_io_handle_t io;
+    const bsp_display_config_t panel_cfg = {
+        .max_transfer_sz = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT * sizeof(uint16_t),
+    };
+    if (bsp_display_new(&panel_cfg, &panel, &io) != ESP_OK) {
+        return NULL;
+    }
+    esp_lcd_panel_disp_on_off(panel, true);
+    const lvgl_port_display_cfg_t disp_cfg = {
+        .io_handle = io,
+        .panel_handle = panel,
+        .buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_DRAW_BUF_HEIGHT,
+        .double_buffer = true,
+        .hres = BSP_LCD_H_RES,
+        .vres = BSP_LCD_V_RES,
+        .flags = { .buff_dma = true, .buff_spiram = false, .swap_bytes = BSP_LCD_BIGENDIAN ? true : false },
+    };
+    lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
+    if (!disp || bsp_touch_new(NULL, &s_touch) != ESP_OK) {
+        return NULL;
+    }
+    const lvgl_port_touch_cfg_t touch_cfg = { .disp = disp, .handle = s_touch };
+    *touch = lvgl_port_add_touch(&touch_cfg);
+    if (!*touch) {
+        return NULL;
+    }
+    lvgl_port_lock(0);
+    lv_indev_set_read_cb(*touch, touch_read);
+    lvgl_port_unlock();
+    return disp;
 }
 
 static bool display_lock(int timeout_ms)
@@ -743,7 +1141,12 @@ static bool display_lock(int timeout_ms)
 
 static void set_brightness(int pct)
 {
-    bsp_display_brightness_set(pct);
+    /* One write. With CONFIG_BSP_ERROR_CHECK (the default) a level the PMU refuses aborts in the BSP; an error
+     * returned here is its LDO-enable step's, after the level was written. */
+    esp_err_t err = bsp_display_brightness_set(pct);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "backlight %d%%: %s", pct, esp_err_to_name(err));
+    }
 }
 
 static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
@@ -771,23 +1174,146 @@ static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
     esp_codec_dev_set_in_gain(mic, db == 33 ? 34.5f : (float)db);
 }
 
+static void keys_stale(void)
+{
+    s_keys_stale = true;
+    s_stale_release_sent = false;
+    s_press_due_us = 0;   /* a press held back is drained too */
+}
+
+/* The hold-off follows the key, as for any edge a read saw: off at a lone
+ * press, on at a release. Both edges in one read leave the key up: a tap, a
+ * click after the release of a press held (the latch's short press;
+ * muse_pmu_poll_key_witnessed reports a release and a new press still down
+ * at two reads), or in the drain a press already seen (its clear failed) and
+ * its release after it. The hold-to-off, the hardware's own way off, comes
+ * back on, as poll_buttons() counts PWR as up. */
+static void key_hold_follows(unsigned key)
+{
+    bool press = key & MUSE_PMU_KEY_PRESS, release = key & MUSE_PMU_KEY_RELEASE;
+    if (press || release) {
+        s_hold_wanted = release;
+    }
+}
+
+/* The PMU takes the wanted hold-off unless it already has it (I2C: it may
+ * take a while, or time out). A write that fails leaves it not known, and
+ * each read after tries again, an empty latch's too, until one succeeds; no
+ * key edge comes of it. */
+static void key_hold_sync(void)
+{
+    if (s_hold_applied != s_hold_wanted) {
+        s_hold_applied = muse_pmu_set_key_shutdown(s_hold_wanted) == ESP_OK ? s_hold_wanted : -1;
+    }
+}
+
+/* What one read saw while the latch is stale (its hold-off already
+ * followed): a press is no press now (the key goes up and down again for the
+ * next one); a release ends what it ends, reported once, even when the clear
+ * after its read failed. */
+static unsigned stale_edges(unsigned key)
+{
+    bool release = key & MUSE_PMU_KEY_RELEASE;
+    if (!release || s_stale_release_sent) {
+        return 0;
+    }
+    s_stale_release_sent = true;
+    return MUSE_BTN_TALK_RELEASE;
+}
+
+/* Empties the PMU's key latch of edges of unknown age: a complete read (read
+ * and cleared), then a complete read that finds it empty, which starts the
+ * next fresh read's window. Until both succeed it stays stale. */
+static unsigned stale_keys_drain(void)
+{
+    static bool logged;
+    unsigned key = 0, again = 0;
+    int64_t at = 0;
+    esp_err_t err = muse_pmu_poll_key_witnessed(&key);
+    if (err == ESP_OK) {
+        at = esp_timer_get_time();
+        err = muse_pmu_poll_key_witnessed(&again);
+        if (err == ESP_OK && again) {
+            err = ESP_ERR_INVALID_STATE;   /* latched since the first read: not empty yet */
+        }
+    }
+    key_hold_follows(key);
+    key_hold_follows(again);
+    key_hold_sync();
+    unsigned ev = stale_edges(key);
+    ev |= stale_edges(again);
+    if (err == ESP_OK) {
+        s_keys_stale = logged = false;
+        s_key_read_us = at;
+    } else if (!logged) {
+        logged = true;
+        ESP_LOGW(TAG, "power key's latch not emptied yet (%s): no press counts", esp_err_to_name(err));
+    }
+    return ev;
+}
+
 static unsigned poll_buttons(void)
 {
     static unsigned tick;
-    if (!s_pmu || tick++ % PMU_KEY_EVERY) {
-        return 0;
+    static bool held, click_down;   /* PWR down at the last read; a click's release, due at this poll */
+    unsigned ev = click_down ? MUSE_BTN_TALK_RELEASE : 0;
+    click_down = false;
+    if (!s_pmu || !muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
+        return ev;
     }
-    unsigned key = muse_pmu_poll_key();
+    if (s_keys_stale) {
+        unsigned drained = stale_keys_drain();   /* a release at most: no press counts */
+        held = held && !(drained & MUSE_BTN_TALK_RELEASE);
+        return ev | drained;
+    }
+    int64_t at = esp_timer_get_time();
+    unsigned key = 0;
+    esp_err_t err = muse_pmu_poll_key_witnessed(&key);
+    key_hold_follows(key);
+    key_hold_sync();
+    /* The last step before a press goes out, after everything here that may block: a failed read or clear, or
+     * edges that may be older than a press may be by now, are drained first, so none of them counts as a
+     * press. A press the last read held back was latched by it: its age runs from the read before that one. */
+    int64_t since = s_press_due_us ? s_press_due_us : s_key_read_us;
+    if (err != ESP_OK || !s_key_read_us || esp_timer_get_time() - since > (int64_t)KEY_FRESH_MS * 1000) {
+        keys_stale();
+        unsigned seen = stale_edges(key);
+        held = held && !(seen & MUSE_BTN_TALK_RELEASE);
+        return ev | seen;
+    }
+    s_press_due_us = muse_pmu_key_press_due() ? s_key_read_us : 0;
+    s_key_read_us = at;
     bool press = key & MUSE_PMU_KEY_PRESS, release = key & MUSE_PMU_KEY_RELEASE;
-    if (press != release) {
-        (void)muse_pmu_set_key_shutdown(release);
+    if (press && release) {
+        /* Both edges in one read: a click from up (a press and its release, a tap); held at the last read, its
+         * release, a new press and that one's release too (a new press still down comes at the next read:
+         * muse_pmu_poll_key). Either way PWR counts as up after it: held, the new press takes the turn
+         * (talk_button's order) and lets it go at the next poll, so a turn never stays open with PWR up (one still
+         * held talks again at its next press). The hold-to-off is back on (key_hold_follows). */
+        ev |= MUSE_BTN_TALK_PRESS | MUSE_BTN_TALK_RELEASE;
+        click_down = held;
+        held = false;
+    } else if (press || release) {
+        held = press;
+        ev |= press ? MUSE_BTN_TALK_PRESS : MUSE_BTN_TALK_RELEASE;
     }
-    return (press ? MUSE_BTN_TALK_PRESS : 0) | (release ? MUSE_BTN_TALK_RELEASE : 0);
+    return ev;
 }
 
 static esp_err_t read_power(muse_power_t *out)
 {
-    return s_pmu ? muse_pmu_read_power(out) : ESP_ERR_INVALID_STATE;
+    /* The percentage only while the gauge reads back on: it decides the low-battery shutdown. */
+    return s_pmu ? muse_pmu_read_power_gauged(out) : ESP_ERR_INVALID_STATE;
+}
+
+/* A power-off's last writes before the PMU's: torque off, the LEDs off, for
+ * the request it holds the motion task with (s_motion_released). */
+static void motion_release(void)
+{
+    scs_set_torque(SERVO_ID_YAW, false);
+    scs_set_torque(SERVO_ID_PITCH, false);
+    stackchan_set_leds_rgb(0, 0, 0);
+    atomic_store(&s_motion_released, atomic_load(&s_motion_req));
 }
 
 static esp_err_t power_off_now(void)
@@ -803,38 +1329,133 @@ static esp_err_t power_off_now(void)
     if (s_mic) {
         esp_codec_dev_close(s_mic);
     }
-    scs_set_torque(SERVO_ID_YAW, false);
-    scs_set_torque(SERVO_ID_PITCH, false);
-    stackchan_set_leds_rgb(0, 0, 0);
+    motion_release();
     return muse_pmu_power_off();
+}
+
+/* A new stop request, published: its word (never 0). */
+static unsigned motion_request(void)
+{
+    if (!++s_motion_gen) {
+        ++s_motion_gen;
+    }
+    atomic_store(&s_motion_req, s_motion_gen);
+    return s_motion_gen;
+}
+
+/* The motion task stops between writes first, so a power-off's own servo
+ * and LED writes are the last ones. True once it has acknowledged this
+ * request's word within MOTION_STOP_WAIT_MS of asking (esp_timer, read before
+ * the request goes out); an older word's acknowledgement, or one seen only
+ * after the deadline, is no stop. */
+static bool motion_pause(void)
+{
+    if (!s_motion_task) {
+        return true;
+    }
+    int64_t deadline = esp_timer_get_time() + (int64_t)MOTION_STOP_WAIT_MS * 1000;
+    unsigned req = motion_request();
+    for (;;) {
+        bool acked = atomic_load(&s_motion_ack) == req;
+        if (esp_timer_get_time() > deadline) {
+            return false;
+        }
+        if (acked) {
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+/* Not powered off after all: the motion task carries on. */
+static void motion_resume(void)
+{
+    atomic_store(&s_motion_req, 0);
+    if (s_motion_task) {
+        xTaskNotifyGive(s_motion_task);
+    }
 }
 
 static esp_err_t power_off(void)
 {
     ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
-    /* The motion task stops between writes first, so power_off's own servo
-     * and LED writes are the last ones. */
-    if (s_motion_task) {
-        s_motion_stop = true;
-        for (int waited = 0; !s_motion_stopped && waited < MOTION_STOP_WAIT_MS; waited += 10) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-    }
+    (void)motion_pause();   /* a person asked: it goes ahead after the wait either way */
     esp_err_t err = power_off_now();
-    /* Only reached if it didn't power off: the motion task carries on. */
-    s_motion_stop = false;
-    if (s_motion_task) {
-        xTaskNotifyGive(s_motion_task);
-    }
+    motion_resume();   /* only reached if it didn't power off */
     return err;
 }
 
-/* SAFE mode (muse_board_t.safe_display_off): the backlight off on the AXP2101. */
+/* muse_board_t.power_off_low_battery: the display, codecs and Muse stay as
+ * they are until the AXP2101 cuts, and it cuts only while it still reads no
+ * VBUS and a battery the rechecks keep the shutdown for (below
+ * BATTERY_OFF_BELOW_PCT + MUSE_BATTERY_SHUTDOWN_HYSTERESIS_PCT), so a cut it
+ * calls off needs nothing put back. A motion task that hasn't stopped calls
+ * it off too, with nothing written. */
+static esp_err_t power_off_low_battery(void)
+{
+    ESP_RETURN_ON_FALSE(s_pmu, ESP_ERR_INVALID_STATE, TAG, "no PMU");
+    esp_err_t err = ESP_ERR_TIMEOUT;
+    if (motion_pause()) {
+        motion_release();
+        err = muse_pmu_power_off_if_battery_below(BATTERY_OFF_BELOW_PCT + MUSE_BATTERY_SHUTDOWN_HYSTERESIS_PCT);
+    }
+    motion_resume();   /* only reached if it didn't power off */
+    return err;
+}
+
+/* Clears bit in one of the AW9523's output latches, keeping its other outputs, up to three tries: whether the latch
+ * reads it clear. */
+static bool safe_latch_clear(i2c_master_dev_handle_t aw, uint8_t reg, uint8_t bit)
+{
+    for (int i = 0; i < 3; i++) {
+        uint8_t v;
+        if (body_reg_read(aw, reg, &v) != ESP_OK) {
+            continue;
+        }
+        if (!(v & bit)) {
+            return true;
+        }
+        uint8_t buf[2] = { reg, (uint8_t)(v & ~bit) };
+        (void)i2c_master_transmit(aw, buf, sizeof(buf), 50);
+    }
+    uint8_t v;
+    return body_reg_read(aw, reg, &v) == ESP_OK && !(v & bit);
+}
+
+/* SAFE mode (muse_board_t.safe_display_off), nothing else of the board up. First the body: an earlier boot may have
+ * left its servos holding (the PY32 keeps their power across a CoreS3 restart), its 5 V on (the LEDs lit in their
+ * last colour), or the AXP2101's DCDC under-voltage power-off off (a crash inside the switch-on). The servos are
+ * told to let go; the bus switch opens, then the boost goes off once the switch reads open (never the boost off
+ * under a closed switch), straight to the AW9523's latches; the protection goes back on. Then the backlight. */
 static void safe_display_off(void)
 {
-    if (bsp_i2c_init() == ESP_OK) {
-        bsp_display_backlight_off();   /* the AXP2101's backlight LDO off (the BSP opens the PMU itself) */
+    scs_uart_init();   /* the servos first: their UART needs no I2C */
+    scs_set_torque(SERVO_ID_YAW, false);
+    scs_set_torque(SERVO_ID_PITCH, false);
+    if (bsp_i2c_init() != ESP_OK) {
+        ESP_LOGE(TAG, "SAFE mode: no I2C: the body's 5 V and the AXP2101's protection not checked");
+        return;
     }
+    i2c_master_dev_handle_t aw = body_dev(AW9523_I2C_ADDR);
+    if (!aw || !safe_latch_clear(aw, AW9523_REG_OUTPUT_P0, (uint8_t)BODY_BUS_OUT_EN) ||
+        !safe_latch_clear(aw, AW9523_REG_OUTPUT_P0 + 1, (uint8_t)(BODY_BOOST_EN >> 8))) {
+        ESP_LOGE(TAG, "SAFE mode: the body's 5 V switch-off not confirmed");
+    }
+    if (aw) {
+        i2c_master_bus_rm_device(aw);
+    }
+    i2c_master_dev_handle_t pmu = body_dev(AXP2101_I2C_ADDR);
+    uint8_t uvp;
+    if (!pmu || !axp2101_uvp_read(pmu, &uvp)) {
+        ESP_LOGE(TAG, "SAFE mode: the AXP2101's DCDC under-voltage power-off can't be read");
+    } else if ((uvp & AXP2101_DC_UVP_OFF) != AXP2101_DC_UVP_OFF &&
+               !axp2101_uvp_set(pmu, (uint8_t)(uvp | AXP2101_DC_UVP_OFF))) {
+        ESP_LOGE(TAG, "SAFE mode: the AXP2101's DCDC under-voltage power-off not confirmed back");
+    }
+    if (pmu) {
+        i2c_master_bus_rm_device(pmu);
+    }
+    bsp_display_backlight_off();   /* the AXP2101's backlight LDO off (the BSP opens the PMU itself) */
 }
 
 static const muse_board_t s_board = {
@@ -860,7 +1481,11 @@ static const muse_board_t s_board = {
     .poll_buttons = poll_buttons,
     .read_power = read_power,
     .charged = MUSE_CHARGED_DONE,   /* the AXP2101's charge-done state */
+    .screen_on_external_power = true,
     .power_off = power_off,
+    .power_off_low_battery = power_off_low_battery,
+    .battery_shutdown_below_pct = BATTERY_OFF_BELOW_PCT,
+    .keys_stale = keys_stale,
 };
 
 const muse_board_t *muse_board_get(void)

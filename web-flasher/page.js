@@ -16,14 +16,15 @@
 // the page's Content-Security-Policy runs only scripts from this site.
 
 import {
-  createSessionLog, fingerprint, logFileName, stopMessage, transferLines, versionsMatch,
+  createSessionLog, fileStamp, fingerprint, logFileName, stopMessage, transferLines, versionsMatch,
 } from "./flasher-core.js";
+import { saveBackup } from "./flash-backup.js";
 import { flashMinimum, installFlasherHooks } from "./flasher-hooks.js";
 import { installPacedSerial } from "./paced-serial.js";
 import { isSdkToken, sendSdkToken } from "./sdk-token.js";
 import { createTokenMemory } from "./token-memory.js";
 import { readGadgetVersion } from "./version-read.js";
-import { DeviceSettingsSession, SETTINGS, statusRows } from "./device-settings.js";
+import { DeviceSettingsSession, SETTINGS, brightnessMin, settingValue, statusRows } from "./device-settings.js";
 import {
   LocalizedError, hasString, initLanguage, language, message, render, renderRich, setLanguage, t, translatePage,
 } from "./i18n.js";
@@ -95,11 +96,43 @@ const showStatus = (el, text, kind = "") => {
 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// A board list or build commit that hasn't come in by then fails like a missing one.
+const STARTUP_WAIT_MS = 20000;
+const errorText = (e) => e?.message || e?.name || String(e);
+
+// build.json only names the footer's commit, so startup doesn't wait for it.
+let buildState = "loading";   // then "loaded" or "unknown"
+const showUnknownBuild = () => {
+  if (buildState === "unknown") $("commit").textContent = t("footer.built.unknown");
+};
+redraws.push(showUnknownBuild);
+const loadBuild = async () => {
+  const r = await fetch("build.json", { cache: "no-cache", signal: AbortSignal.timeout(STARTUP_WAIT_MS) });
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const commit = (await r.json())?.commit;
+  if (typeof commit !== "string" || !/^[0-9a-f]{7,40}$/i.test(commit)) throw new Error("no commit id");
+  return commit;
+};
+loadBuild().then(
+  (commit) => {
+    buildState = "loaded";
+    log.add("page", `built from ${commit}`);
+    const link = $("commit");
+    link.href += `/commit/${commit}`;
+    link.textContent = commit.slice(0, 7);
+  },
+  (e) => {
+    buildState = "unknown";
+    log.add("page", `built from an unknown commit (build.json: ${errorText(e)})`);
+    showUnknownBuild();
+  },
+);
+
 // Without a board list the page can't install, but the token step, Check
 // version and Device settings still run: with no port filter and no
 // board-specific write pacing.
 const loadBoards = async () => {
-  const r = await fetch("boards.json", { cache: "no-cache" });
+  const r = await fetch("boards.json", { cache: "no-cache", signal: AbortSignal.timeout(STARTUP_WAIT_MS) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const list = await r.json();
   const named = (value) => typeof value === "string" && value !== "";
@@ -108,14 +141,10 @@ const loadBoards = async () => {
   }
   return list;
 };
-const [boards, build] = await Promise.all([
-  loadBoards().catch((e) => {
-    log.add("page", `boards.json failed to load (${e.message})`);
-    return [];
-  }),
-  fetch("build.json", { cache: "no-cache" }).then((r) => r.json()).catch(() => null),
-]);
-log.add("page", `built from ${build?.commit ?? "an unknown commit"}`);
+const boards = await loadBoards().catch((e) => {
+  log.add("page", `boards.json failed to load (${errorText(e)})`);
+  return [];
+});
 for (const { board, name } of boards) {
   select.add(new Option(name, board));
 }
@@ -134,6 +163,7 @@ let manifestFailed = false;
 const MANIFEST_WAIT_MS = 20000;
 // Redraws the page's buttons once they are set up (renderSettings, below).
 let renderControls = () => {};
+
 // Resolves to whether this was still the newest selection when its
 // manifest came in; false at once when no board matches the selection.
 const update = async () => {
@@ -173,10 +203,40 @@ const update = async () => {
 };
 // A board's note is "note.<board>" in i18n.js, if it has one.
 const showBoardNote = () => {
-  const key = `note.${board?.board}`;
-  renderRich($("board-note"), board && hasString(key) ? t(key) : "");
+  const key = board ? `note.${board.board}` : null;
+  renderRich($("board-note"), key && hasString(key) ? t(key) : "");
 };
 redraws.push(() => board && showBoardNote());
+
+// A folder lives only in this tab and is consumed by one install run's backup,
+// which goes into a new file there. A save-file picker isn't used: it truncates
+// an existing file it is given before the page could refuse it.
+// Leave the choice on after use: continuing without a backup is explicit.
+const backupOpt = $("backup-opt");
+let backupFolder = null;
+let choosingBackup = false;
+let backupProgress = null;
+if (backupOpt && window.showDirectoryPicker) {
+  $("backup-panel").hidden = false;
+  backupOpt.addEventListener("change", () => {
+    backupFolder = null;
+    $("backup-choice").hidden = !backupOpt.checked;
+    showStatus($("backup-status"), "");
+    renderControls();
+  });
+  $("backup-pick").addEventListener("click", async () => {
+    choosingBackup = true;
+    backupFolder = null;
+    renderControls();
+    try {
+      backupFolder = await window.showDirectoryPicker({ mode: "readwrite" });
+    } catch { /* cancellation leaves install disabled until the user decides */ }
+    choosingBackup = false;
+    showStatus($("backup-status"), message(backupFolder ? "backup.ready" : "backup.empty"), backupFolder ? "ok" : "error");
+    renderControls();
+  });
+}
+
 const selectBoard = async () => {
   if (await update()) log.add("page", `board ${board.board}: this page installs ${manifest?.version ?? "(no manifest)"}`);
 };
@@ -441,6 +501,39 @@ if (pacing) {
   customElements.whenDefined("ewt-install-dialog").then(() => renderControls());
   installFlasherHooks({
     getSelection: () => ({ usb: allPorts.checked ? null : board?.usb ?? null, minFlashBytes, erase: board?.erase ?? true }),
+    beforeChange: async (loader, size, dialog) => {
+      if (!backupOpt?.checked) return;
+      const run = installRun;
+      // A retry from the same dialog (Back, then Install) after a failed erase or
+      // write: the flash from before is in this run's verified backup.
+      if (run?.backedUp && run.dialog === dialog) return;
+      const folder = backupFolder;
+      backupFolder = null;
+      const check = () => {
+        if (!folder || !run || !run.started || run.dialog !== dialog || run !== installRun ||
+            closingDialogs.has(dialog) || unplugsOf(run.port) !== run.unplugs) throw new LocalizedError("backup.failed");
+      };
+      // The dialog draws its lines (transferLines below) again for each percent.
+      const showProgress = (percent) => {
+        backupProgress = percent;
+        dialog.requestUpdate?.();
+      };
+      showProgress(0);
+      try {
+        const file = await saveBackup(loader, size, folder, `gadget-private-${fileStamp(new Date())}`, check, (fraction) => {
+          const percent = Math.floor(100 * fraction);
+          if (backupProgress !== percent) showProgress(percent);
+        });
+        run.backedUp = true;
+        showStatus($("backup-status"), message("backup.saved", { file }), "ok");
+      } catch {
+        showStatus($("backup-status"), message("backup.failed"), "error");
+        throw new LocalizedError("backup.failed");
+      } finally {
+        showProgress(null);
+        renderControls();
+      }
+    },
     onErase: () => {
       if (installRun) installRun.erased = true;
       log.add("install", "erasing the flash");
@@ -465,7 +558,7 @@ if (pacing) {
         } else {
           installRun = {
             dialog, board, manifest, port: dialog.port, started: false, erased: false, writeStarted: false,
-            installed: false, oldVersion: null, unplugs: pickedAt.get(dialog.port) ?? unplugsOf(dialog.port),
+            installed: false, backedUp: false, oldVersion: null, unplugs: pickedAt.get(dialog.port) ?? unplugsOf(dialog.port),
           };
           log.add("install", `connected to ${portName(dialog.port)} for ${board.name}; this page installs ${manifest?.version ?? "?"}`);
           showStatus($("install-status"), "");
@@ -529,7 +622,8 @@ if (pacing) {
         }
       },
       // Drawn into the dialog, in the page's language.
-      transferLines: () => transferLines(board),
+      transferLines: () => backupProgress === null ? transferLines(board)
+        : [message("backup.progress", { percent: backupProgress }), ...transferLines(board)],
       onFinished: () => log.add("install", "written; closing the installer to check the version"),
     },
   });
@@ -746,6 +840,7 @@ $("check-version").addEventListener("click", async () => {
 });
 
 $("save-log").addEventListener("click", () => {
+  if (buildState === "loading") log.add("page", "build.json still loading, so the commit isn't known yet");
   log.add("page", "log saved");
   const link = document.createElement("a");
   link.href = URL.createObjectURL(new Blob([log.text()], { type: "text/plain" }));
@@ -754,10 +849,13 @@ $("save-log").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 });
 
-// Device settings: reads ">status" and changes the five settings
-// device-settings.js allows, each confirmed by the gadget and read back.
-const SETTING_KEYS = Object.keys(SETTINGS);
+// Device settings: reads ">status" and changes the settings
+// device-settings.js allows that the gadget reports, each confirmed by the
+// gadget and read back.
 const field = (key) => $(`set-${key}`);
+// The settings this page has a control for: an older index.html (cached) has
+// no Wake word row.
+const SETTING_KEYS = Object.keys(SETTINGS).filter((key) => field(key));
 let settings = null;   // the open DeviceSettingsSession
 let confirmed = null;  // the gadget's last status
 let settingsBusy = false;
@@ -765,12 +863,13 @@ let settingsClosing = null;   // close() of the last session, until it finishes
 const draft = () =>
   Object.fromEntries(SETTING_KEYS.map((key) => [
     key,
-    key === "speaker" ? field(key).checked : field(key).value === "" ? NaN : Number(field(key).value),
+    SETTINGS[key].boolean ? field(key).checked : field(key).value === "" ? NaN : Number(field(key).value),
   ]));
+const reported = (key) => settingValue(confirmed, key) !== undefined;
 const edits = () => {
   if (!confirmed) return [];
   const values = draft();
-  return SETTING_KEYS.filter((key) => values[key] !== confirmed.device[key]);
+  return SETTING_KEYS.filter((key) => reported(key) && values[key] !== settingValue(confirmed, key));
 };
 const renderSettings = () => {
   const online = Boolean(settings?.online);
@@ -792,6 +891,10 @@ const renderSettings = () => {
   // The button opens the port before the dialog that closes it: on only once the dialog is defined.
   const dialogDefined = Boolean(customElements.get("ewt-install-dialog"));
   $("install-activate").disabled = holding || tokenSending || installing || !minFlashBytes || !dialogDefined;
+  if (backupOpt) {
+    backupOpt.disabled = $("backup-pick").disabled = installing || choosingBackup;
+    if (choosingBackup || (backupOpt.checked && !backupFolder)) $("install-activate").disabled = true;
+  }
   const dialogNote = $("install-dialog-failed");   // absent from an older cached index.html
   if (dialogNote) dialogNote.hidden = !dialogFailed || dialogDefined;
   $("send-token").disabled = !pacing || holding || tokenSending || installing;
@@ -833,9 +936,16 @@ const renderSettings = () => {
 const showSettings = (status) => {
   confirmed = status;
   if (status) {
+    field("brightness").min = brightnessMin(status);   // the gadget's own floor, if it has one
     for (const key of SETTING_KEYS) {
-      if (key === "speaker") field(key).checked = status.device[key];
-      else field(key).value = status.device[key];
+      // Only the settings this board reports: the rest are hidden and left
+      // out of the form's checks.
+      const shown = reported(key);
+      field(key).disabled = !shown;
+      for (const el of [$(`control-${key}`), $(`label-${key}`)]) if (el) el.hidden = !shown;   // an older page has neither
+      if (!shown) continue;
+      if (SETTINGS[key].boolean) field(key).checked = settingValue(status, key);
+      else field(key).value = settingValue(status, key);
     }
   }
   renderSettings();
@@ -957,9 +1067,3 @@ window.addEventListener("pagehide", () => settings?.close().catch(() => {}));
 redraws.push(renderSettings);
 renderControls = renderSettings;
 renderSettings();
-
-if (build?.commit) {
-  const link = $("commit");
-  link.href += `/commit/${build.commit}`;
-  link.textContent = build.commit.slice(0, 7);
-}

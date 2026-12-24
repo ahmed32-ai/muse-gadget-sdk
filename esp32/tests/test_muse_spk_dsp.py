@@ -62,8 +62,8 @@ class SpkDsp(unittest.TestCase):
         board = (MUSE / 'boards' / 'board_m5stack_cores3.c').read_text()
         lite = board.split('#if CONFIG_MUSE_BOARD_M5STACK_CORES3LITE', 1)[1]
         self.assertNotIn('.speaker_speech_chain = true,', lite)
-        self.assertIn('.speaker_boost_db10 = 240,', board)
-        self.assertIn('.speaker_pcm_gain_x10 = 20,', board)
+        self.assertIn('.speaker_boost_db10 = 120,', board)
+        self.assertIn('.speaker_pcm_gain_x10 = 10,', board)
         self.assertIn('.speaker_pcm_gain_x10 = 10,', lite)
         self.assertIn('.speaker_equalizer = true,', lite)
 

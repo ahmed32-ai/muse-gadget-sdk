@@ -209,8 +209,7 @@ static muse_spk_eq_t *s_play_eq;
 static void speaker_chain(int16_t *pcm, size_t n) {
     const muse_board_t *b = muse_board;
     if (s_play_chain) {
-        muse_spk_chain_run_with_tuning(s_play_chain, pcm, n, MUSE_AUDIO_RATE, b ? b->speaker_speech_hpf_hz : 0,
-                                       b ? b->speaker_speech_thr_db : 0, b ? b->speaker_speech_makeup_db : 0);
+        muse_spk_chain_run(s_play_chain, pcm, n, MUSE_AUDIO_RATE);
     }
     if (s_play_eq) {
         muse_spk_eq_process(s_play_eq, pcm, n, MUSE_AUDIO_RATE);

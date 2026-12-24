@@ -699,8 +699,7 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
         size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
         memcpy(piece, mono, n * sizeof(int16_t));
         if (s_chain) {
-            muse_spk_chain_run_with_tuning(s_chain, piece, n, MUSE_AUDIO_RATE, muse_board->speaker_speech_hpf_hz,
-                                           muse_board->speaker_speech_thr_db, muse_board->speaker_speech_makeup_db);
+            muse_spk_chain_run(s_chain, piece, n, MUSE_AUDIO_RATE);
         }
         if (s_eq) {
             muse_spk_eq_process(s_eq, piece, n, MUSE_AUDIO_RATE);

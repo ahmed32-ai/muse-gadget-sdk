@@ -162,16 +162,9 @@ void muse_spk_dsp_enable(bool on);
 typedef struct {
     muse_spk_dsp_t d;
     uint32_t gen;
-    int hpf_hz_override;
-    float thr_db_override, makeup_db_override;
     bool made, on;
 } muse_spk_chain_t;
 void muse_spk_chain_run(muse_spk_chain_t *c, int16_t *pcm, size_t n, int rate);
-/* As above; 0 uses saved settings, negative disables the HPF, positive overrides its cutoff. */
-void muse_spk_chain_run_with_hpf(muse_spk_chain_t *c, int16_t *pcm, size_t n, int rate, int hpf_hz_override);
-/* Also override the compressor threshold (<0 dBFS) and makeup gain (>0 dB); 0 keeps each saved value. */
-void muse_spk_chain_run_with_tuning(muse_spk_chain_t *c, int16_t *pcm, size_t n, int rate, int hpf_hz_override,
-                                    float thr_db_override, float makeup_db_override);
 void muse_spk_chain_reset(muse_spk_chain_t *c);
 
 /*

@@ -29,6 +29,9 @@ CONFIG_MUSE_DEVICE_MODEL_NAME="M5Stack CoreS3 Lite"
 CONFIG_MUSE_BOARD_M5STACK_CORES3LITE=y
 # The AW88298 and 1 W speaker are quiet at the usual 70%.
 CONFIG_MUSE_DEFAULT_VOLUME=100
+# Realtime voice calls are available on the Lite; the UI switch enables or
+# disables them at runtime.
+CONFIG_MUSE_REALTIME_VOICE=y
 # Unused by Muse builds (the talk button confirms pairing); GPIO0 is I2S MCLK here.
 CONFIG_HOMEHUB_BUTTON_GPIO=0
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y

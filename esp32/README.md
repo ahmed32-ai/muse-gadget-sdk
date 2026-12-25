@@ -836,7 +836,7 @@ their upstream licenses:
   button-menu fonts, are subsets of GNU Unifont (SIL OFL 1.1, or GPL-2.0+ with
   the font embedding exception; see
   [`LICENSE-unifont.txt`](components/muse/fonts/LICENSE-unifont.txt)), Noto
-  Sans SC and Noto Sans KR (SIL OFL 1.1; see
+  Sans SC, Noto Sans TC and Noto Sans KR (SIL OFL 1.1; see
   [`LICENSE-noto-cjk.txt`](components/muse/fonts/LICENSE-noto-cjk.txt)) and
   Montserrat Medium (SIL OFL 1.1), and its `fonts/type/` subsets of Montserrat
   Medium and SemiBold (SIL OFL 1.1; see

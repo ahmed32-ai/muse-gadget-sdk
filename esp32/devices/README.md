@@ -1252,12 +1252,15 @@ Japanese and Korean in captions** under **Muse** in the build's `menuconfig`,
 and rebuild. That's GNU Unifont, about 1.2 MB of flash.
 [`devices/sdkconfig.muse-cjk-noto`](sdkconfig.muse-cjk-noto) in its place
 draws anti-aliased Noto Sans SC instead, about 910 KB: kana and GB2312's
-hanzi, no Hangul. On the ESP-Mosaico, `CONFIG_MUSE_CJK_FONT_24=y` with
+hanzi, no Hangul. For Traditional Chinese,
+[`devices/sdkconfig.muse-cjk-noto-tc`](sdkconfig.muse-cjk-noto-tc) draws Noto
+Sans TC the same way, about 770 KB: Big5's frequently used hanzi, bopomofo and
+kana, no Hangul. On the ESP-Mosaico, `CONFIG_MUSE_CJK_FONT_24=y` with
 Unifont's overlay draws Korean at 24 px in its place, about 1.5 MB with no
 ideographs ([ESP-Mosaico](#espressif-esp-mosaico-experimental)). The
 reTerminal Sticky builds with `tools/board.sh`, which
 has no `MUSE_CJK`: add the overlay to its `idf.py` command or use
-`menuconfig`. Its e-paper UI draws Unifont only, even with the Noto overlay.
+`menuconfig`. Its e-paper UI draws Unifont only, even with a Noto overlay.
 Without the font, those characters show as boxes and call subtitles ask for
 Latin-1 only.
 

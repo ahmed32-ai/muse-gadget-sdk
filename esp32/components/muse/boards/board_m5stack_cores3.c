@@ -241,8 +241,8 @@ static const muse_board_t s_board = {
     .set_brightness = set_brightness,
     .safe_display_off = safe_display_off,
     .audio_init = audio_init,
-    .speaker_32bit_mono = true,
 #if CONFIG_MUSE_BOARD_M5STACK_CORES3LITE
+    .speaker_32bit_mono = true,
     .speaker_boost_db10 = 120,
     .speaker_pcm_gain_x10 = 10,
     .speaker_equalizer = true,

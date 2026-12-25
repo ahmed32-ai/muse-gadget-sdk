@@ -55,9 +55,6 @@ typedef enum {
     MUSE_SETTING_BLE,
     MUSE_SETTING_SERVER,
     MUSE_SETTING_VOICE_NOTES,
-#if CONFIG_MUSE_REALTIME_VOICE
-    MUSE_SETTING_HANDS_FREE,
-#endif
 #if CONFIG_MUSE_AVATAR_SYNC
     MUSE_SETTING_AVATAR,
 #endif
@@ -143,11 +140,6 @@ bool muse_settings_ble_on(void);
 /* StopWatch: false selects realtime PTT; true selects voice notes only. */
 bool muse_settings_voice_notes(void);
 void muse_settings_set_voice_notes(bool on);
-#if CONFIG_MUSE_REALTIME_VOICE
-/* Runtime switch for realtime voice calls (hands-free and PTT). Default on. */
-bool muse_settings_hands_free(void);
-void muse_settings_set_hands_free(bool on);
-#endif
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 bool muse_settings_wakeword_on(void);   /* hands-free listening opt-in; default off */
 #endif

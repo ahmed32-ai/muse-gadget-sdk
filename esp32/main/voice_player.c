@@ -26,8 +26,6 @@
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 
-#include <math.h>
-
 static const char *TAG = "link.voice_player";
 
 // Ten seconds of reply, so synthesis can run well ahead of playback.
@@ -47,34 +45,6 @@ static TaskHandle_t s_task;
 static volatile bool s_active;
 static volatile bool s_ended;
 static volatile bool s_started;
-static uint64_t s_input_square_sum;
-static uint64_t s_input_samples;
-static int32_t s_input_peak;
-
-static void input_level_reset(void) {
-    s_input_square_sum = 0;
-    s_input_samples = 0;
-    s_input_peak = 0;
-}
-
-static void input_level_add(const int16_t *pcm, size_t samples) {
-    for (size_t i = 0; i < samples; i++) {
-        int32_t v = pcm[i];
-        int32_t a = v < 0 ? -v : v;
-        if (a > s_input_peak) s_input_peak = a;
-        s_input_square_sum += (int64_t)v * (int64_t)v;
-    }
-    s_input_samples += samples;
-}
-
-static void input_level_log(void) {
-    if (!s_input_samples) return;
-    double rms = sqrt((double)s_input_square_sum / (double)s_input_samples);
-    double rms_db = 20.0 * log10(rms / 32768.0 + 1e-12);
-    double peak_db = 20.0 * log10((double)s_input_peak / 32768.0 + 1e-12);
-    ESP_LOGI(TAG, "reply input: %.1f dBFS rms, %.1f dBFS peak, %llu samples",
-             rms_db, peak_db, (unsigned long long)s_input_samples);
-}
 
 // 16 kHz mono to 48 kHz stereo 32-bit, by linear interpolation. `last`
 // carries the previous sample across chunks.
@@ -146,7 +116,6 @@ void voice_player_begin(void) {
     xEventGroupWaitBits(s_events, BIT_IDLE, pdFALSE, pdTRUE, portMAX_DELAY);
     // Nothing is blocked on the buffer now, so the reset succeeds.
     xStreamBufferReset(s_buf);
-    input_level_reset();
     s_ended = false;
     s_started = false;
     s_active = true;
@@ -155,7 +124,6 @@ void voice_player_begin(void) {
 }
 
 esp_err_t voice_player_write(const int16_t *pcm, size_t samples) {
-    input_level_add(pcm, samples);
     const uint8_t *p = (const uint8_t *)pcm;
     size_t left = samples * sizeof(int16_t);
     while (left) {
@@ -169,7 +137,6 @@ esp_err_t voice_player_write(const int16_t *pcm, size_t samples) {
 
 void voice_player_end(void) {
     s_ended = true;
-    input_level_log();
 }
 
 bool voice_player_wait(int timeout_ms) {

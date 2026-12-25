@@ -159,29 +159,6 @@ void muse_settings_set_wifi(const char *ssid, const char *pass)
     strlcpy(saved_pass, pass, sizeof(saved_pass));
     saves++;
 }
-static muse_spk_eq_cfg_t eq_setting;
-void muse_spk_eq_defaults(muse_spk_eq_cfg_t *c) {
-    memset(c, 0, sizeof(*c));
-}
-bool muse_spk_eq_settings_ok(const muse_spk_eq_cfg_t *c) {
-    for (int i = 0; i < MUSE_SPK_EQ_BANDS; i++) {
-        if (c->band_db[i] < -6 || c->band_db[i] > 6) return false;
-    }
-    return c->boost_db <= MUSE_SPK_EQ_MAX_BOOST_DB;
-}
-void muse_spk_eq_config(muse_spk_eq_cfg_t *out, uint32_t *gen) {
-    *out = eq_setting;
-    if (gen) *gen = 1;
-}
-bool muse_spk_eq_preview(const muse_spk_eq_cfg_t *c) {
-    (void)c;
-    return true;
-}
-bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c) {
-    if (!muse_spk_eq_settings_ok(c)) return false;
-    eq_setting = *c;
-    return true;
-}
 /* The card list's rows for the Muse Gadgets pages (Talk, Passcode, Watch face, Developer, Tests): the home reads
  * whether each shows; opening one fails this focused test. */
 bool muse_settings_developer(void) { return false; }

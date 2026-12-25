@@ -726,6 +726,9 @@ void muse_audio_write_drop(void)
     if (s_chain) {
         muse_spk_chain_reset(s_chain);
     }
+    if (s_eq) {
+        muse_spk_eq_reset(s_eq);
+    }
 }
 
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)

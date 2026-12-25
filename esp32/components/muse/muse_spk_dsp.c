@@ -548,6 +548,8 @@ bool muse_spk_eq_preview(const muse_spk_eq_cfg_t *c)
 
 bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c)
 {
+    muse_spk_eq_cfg_t old;
+    muse_spk_eq_config(&old, NULL);
     if (!muse_spk_eq_preview(c)) {
         return false;
     }
@@ -565,6 +567,7 @@ bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c)
     }
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "equalizer settings not saved: %s", esp_err_to_name(err));
+        muse_spk_eq_preview(&old);
         return false;
     }
 #endif

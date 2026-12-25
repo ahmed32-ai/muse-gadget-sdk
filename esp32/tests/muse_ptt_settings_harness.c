@@ -21,8 +21,6 @@
 
 static bool saved, value;
 static int commits, notices;
-static bool hands_saved;
-static uint8_t hands_value;
 /* Developer mode's key: stored only while it's on. */
 static bool dev_saved;
 static int closes;
@@ -49,7 +47,6 @@ esp_err_t nvs_get_u8(nvs_handle_t h,const char *key,uint8_t *v) {
     if(!strcmp(key,"volume") && vol_saved) { *v=vol_value; return ESP_OK; }
     if(!strcmp(key,"speaker") && spk_saved) { *v=spk_value; return ESP_OK; }
     if(!strcmp(key,"bright") && bright>=0) { *v=(uint8_t)bright; return ESP_OK; }
-    if(!strcmp(key,"hands_free") && hands_saved) { *v=hands_value; return ESP_OK; }
     return ESP_FAIL;
 }
 esp_err_t nvs_erase_key(nvs_handle_t h,const char *key) {
@@ -67,7 +64,6 @@ esp_err_t nvs_set_u8(nvs_handle_t h,const char *key,uint8_t v) {
     if(!strcmp(key,"volume")) { vol_saved=true; vol_value=v; ++vol_writes; return ESP_OK; }
     if(!strcmp(key,"speaker")) { spk_saved=true; spk_value=v; ++vol_writes; return ESP_OK; }
     if(!strcmp(key,"bright")) { bright=v; return ESP_OK; }
-    if(!strcmp(key,"hands_free")) { hands_saved=true; hands_value=v; return ESP_OK; }
     assert(!strcmp(key,"voice_notes")); saved=true; value=v; return ESP_OK;
 }
 esp_err_t nvs_commit(nvs_handle_t h) {
@@ -79,9 +75,6 @@ int xSemaphoreTake(SemaphoreHandle_t h, TickType_t t) { (void)h; (void)t; return
 int xSemaphoreGive(SemaphoreHandle_t h) { (void)h; return 1; }
 static void changed(muse_setting_t what) {
     assert(what==MUSE_SETTING_VOICE_NOTES
-#if CONFIG_MUSE_REALTIME_VOICE
-           || what==MUSE_SETTING_HANDS_FREE
-#endif
            || what==MUSE_SETTING_DEVELOPER || what==MUSE_SETTING_SERVER);
     ++notices;
 }
@@ -283,13 +276,6 @@ int main(int argc,char **argv) {
     muse_settings_set_voice_notes(false);
     assert(!muse_settings_voice_notes() && !value && commits==2 && notices==2);
     int base_commits = commits, base_notices = notices;
-#if CONFIG_MUSE_REALTIME_VOICE
-    assert(muse_settings_hands_free());
-    muse_settings_set_hands_free(false);
-    assert(!muse_settings_hands_free() && hands_saved && hands_value == 0);
-    muse_settings_set_hands_free(true);
-    assert(muse_settings_hands_free() && hands_saved && hands_value == 1);
-#endif
     base_commits = commits;
     base_notices = notices;
     /* Developer mode: off by default, kept across a restart, off again by

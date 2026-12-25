@@ -52,7 +52,7 @@ class MotionTests(unittest.TestCase):
             'typedef struct { esp_err_t (*motion_enable)(bool); '
             'esp_err_t (*motion_read)(muse_motion_sample_t *); void *mic_init; '
             'bool speaker_speech_chain, speaker_equalizer; float speaker_dsp_hpf_hz; '
-            'int speaker_boost_db10, speaker_pcm_gain_x10; } muse_board_t;\n'
+            'int speaker_boost_db10, speaker_pcm_gain_x10; bool speaker_32bit_mono; } muse_board_t;\n'
             'extern const muse_board_t *muse_board;\nbool muse_state_asleep(void);\n')
         # Copy verbatim so quoted board/settings includes resolve to the test
         # interfaces; classifier and driver compile directly from the tree.
@@ -62,7 +62,7 @@ class MotionTests(unittest.TestCase):
         (tmp / "s3_18_motion.inc").write_text(board[start:board.index("#endif", start)])
         audio = (MUSE / "muse_audio.c").read_text()
         (tmp / "motion_audio_write.inc").write_text(
-            audio[audio.index("esp_err_t muse_audio_write_chained("):audio.index("float muse_audio_dbfs(")])
+            audio[audio.index("static esp_err_t speaker_write("):audio.index("float muse_audio_dbfs(")])
         cls.binary = tmp / "motion"
         built = subprocess.run([
             *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",

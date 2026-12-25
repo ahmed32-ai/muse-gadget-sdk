@@ -89,9 +89,6 @@ static int s_brightness_min = 10;   /* muse_settings_set_brightness_min */
 #endif
 /* StopWatch samples this at the next press, never during an active call. */
 static atomic_bool s_voice_notes;
-#if CONFIG_MUSE_REALTIME_VOICE
-static atomic_bool s_hands_free = true;
-#endif
 #if CONFIG_MUSE_MOTION_GESTURES
 static atomic_bool s_lift_wake, s_face_down_quiet;
 #endif
@@ -266,11 +263,6 @@ esp_err_t muse_settings_init(void)
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     if (nvs_get_u8(s_nvs, "voice_notes", &b) == ESP_OK) {
         atomic_store(&s_voice_notes, b != 0);
-    }
-#endif
-#if CONFIG_MUSE_REALTIME_VOICE
-    if (nvs_get_u8(s_nvs, "hands_free", &b) == ESP_OK) {
-        atomic_store(&s_hands_free, b != 0);
     }
 #endif
     load_u8("bright", &s.brightness);
@@ -601,17 +593,6 @@ void muse_settings_set_voice_notes(bool on)
     save_u8("voice_notes", on);
     notify(MUSE_SETTING_VOICE_NOTES);
 }
-
-#if CONFIG_MUSE_REALTIME_VOICE
-bool muse_settings_hands_free(void) { return atomic_load(&s_hands_free); }
-
-void muse_settings_set_hands_free(bool on)
-{
-    atomic_store(&s_hands_free, on);
-    save_u8("hands_free", on);
-    notify(MUSE_SETTING_HANDS_FREE);
-}
-#endif
 
 #if CONFIG_MUSE_APP_VIEW
 bool muse_settings_apps_on(void) { return s_apps_on; }

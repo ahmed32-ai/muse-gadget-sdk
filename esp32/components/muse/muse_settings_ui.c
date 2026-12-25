@@ -344,12 +344,10 @@ static lv_obj_t *s_ble_sw, *s_ble_status;
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
 static lv_obj_t *s_notes_sw;
 #endif
-#if CONFIG_MUSE_REALTIME_VOICE
-static lv_obj_t *s_hands_free_sw;
-#endif
 static lv_obj_t *s_spk_mute;   /* the muted-speaker icon on the Speaker row while speaker_volume is 0 */
 static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_bright_val, *s_bright_sl, *s_mic_bar, *s_mic_val;
 static lv_obj_t *s_eq_sl[MUSE_SPK_EQ_BANDS + 1], *s_eq_val[MUSE_SPK_EQ_BANDS + 1];
+static int s_eq_saved[MUSE_SPK_EQ_BANDS + 1];
 static lv_obj_t *s_eq_spk_sw, *s_eq_vol_sl, *s_eq_vol_val;
 static const char *const EQ_BAND_LABELS[MUSE_SPK_EQ_BANDS] = {
     "Bass (100 Hz)", "Low-mid (300 Hz)", "Mid (1 kHz)", "Presence (3 kHz)", "Treble (6 kHz)",
@@ -897,6 +895,7 @@ static lv_obj_t *slider_with_data(lv_obj_t *list, const char *text, int lo, int 
     muse_theme_set_style_bg_color(s, lv_color_hex(COLOR_TEXT), LV_PART_KNOB);
     lv_obj_set_style_pad_all(s, 6, LV_PART_KNOB);
     lv_obj_set_ext_click_area(s, 16);
+    lv_obj_add_event_cb(s, cb, LV_EVENT_PRESSED, user_data);
     lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, user_data);
     lv_obj_add_event_cb(s, cb, LV_EVENT_RELEASED, user_data);
     lv_obj_add_event_cb(s, cb, LV_EVENT_PRESS_LOST, user_data);
@@ -1042,6 +1041,7 @@ static void drop(lv_obj_t *p)
     if (p == s_eq) {
         memset(s_eq_sl, 0, sizeof(s_eq_sl));
         memset(s_eq_val, 0, sizeof(s_eq_val));
+        memset(s_eq_saved, 0, sizeof(s_eq_saved));
         s_eq_spk_sw = s_eq_vol_sl = s_eq_vol_val = NULL;
     }
     lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_eq, &s_sleep, &s_battery, &s_power, &s_text,
@@ -2160,17 +2160,6 @@ static void on_notes_sw(lv_event_t *e)
 }
 #endif
 
-#if CONFIG_MUSE_REALTIME_VOICE
-static void on_hands_free_sw(lv_event_t *e)
-{
-    bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-    muse_settings_set_hands_free(on);
-    if (!on) {
-        muse_voice_call_end();
-    }
-}
-#endif
-
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 /* The listening opt-in, shared with wake.on and the quick menu, and persisted
  * by muse_wakeword_set_enabled. */
@@ -2243,7 +2232,26 @@ static void on_eq(lv_event_t *e)
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     muse_spk_eq_cfg_t cfg;
     muse_spk_eq_config(&cfg, NULL);
-    int value = lv_slider_get_value(lv_event_get_target(e));
+    lv_obj_t *target = lv_event_get_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_eq_saved[i] = i == MUSE_SPK_EQ_BANDS ? cfg.boost_db : cfg.band_db[i];
+        return;
+    }
+    int value = lv_slider_get_value(target);
+    if (code == LV_EVENT_PRESS_LOST) {
+        int saved = s_eq_saved[i];
+        lv_slider_set_value(target, saved, LV_ANIM_OFF);
+        value = saved;
+        set_val(s_eq_val[i], "%+d dB", value);
+        if (i == MUSE_SPK_EQ_BANDS) {
+            cfg.boost_db = (uint8_t)value;
+        } else {
+            cfg.band_db[i] = (int8_t)value;
+        }
+        muse_spk_eq_preview(&cfg);
+        return;
+    }
     if (i == MUSE_SPK_EQ_BANDS) {
         cfg.boost_db = (uint8_t)value;
     } else {
@@ -2366,10 +2374,6 @@ static void build_sound_page(lv_obj_t *tile)
     return;
 #endif
     s_sound = page(tile, "Sound", true, &list);
-#if CONFIG_MUSE_REALTIME_VOICE
-    s_hands_free_sw = switch_row(list, "Hands-free calls", muse_settings_hands_free(), on_hands_free_sw);
-    note(list, "Off: realtime voice calls cannot start; turn it back on to start calls again.");
-#endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     s_notes_sw = switch_row(list, "Voice notes", muse_settings_voice_notes(), on_notes_sw);
     note(list, "Off: hold yellow to talk live, release to listen; blue ends the call. On: hold yellow to send a voice note. Applies to the next call.");
@@ -2435,11 +2439,6 @@ static void build_sound_page(lv_obj_t *tile)
 
 static void tick_sound(void)
 {
-#if CONFIG_MUSE_REALTIME_VOICE
-    if (s_hands_free_sw) {
-        lv_obj_set_state(s_hands_free_sw, LV_STATE_CHECKED, muse_settings_hands_free());
-    }
-#endif
 #if CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY && CONFIG_MUSE_REALTIME_VOICE
     lv_obj_set_state(s_notes_sw, LV_STATE_CHECKED, muse_settings_voice_notes());
 #endif

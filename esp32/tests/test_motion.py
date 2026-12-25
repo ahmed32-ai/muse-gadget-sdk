@@ -30,6 +30,22 @@ ROOT = Path(__file__).resolve().parents[1]
 MUSE = ROOT / "components/muse"
 
 
+def extract_c_function(source, signature):
+    start = source.index(signature)
+    brace = source.index("{", start)
+    depth = 0
+    end = brace
+    for end in range(brace, len(source)):
+        if source[end] == "{":
+            depth += 1
+        elif source[end] == "}":
+            depth -= 1
+            if depth == 0:
+                end += 1
+                break
+    return source[start:end]
+
+
 class MotionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -62,7 +78,9 @@ class MotionTests(unittest.TestCase):
         (tmp / "s3_18_motion.inc").write_text(board[start:board.index("#endif", start)])
         audio = (MUSE / "muse_audio.c").read_text()
         (tmp / "motion_audio_write.inc").write_text(
-            audio[audio.index("static esp_err_t speaker_write("):audio.index("float muse_audio_dbfs(")])
+            extract_c_function(audio, "static esp_err_t speaker_write(")
+            + "\n"
+            + extract_c_function(audio, "esp_err_t muse_audio_write_chained("))
         cls.binary = tmp / "motion"
         built = subprocess.run([
             *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",

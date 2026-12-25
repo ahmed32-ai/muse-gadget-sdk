@@ -2616,7 +2616,13 @@ static void run_call(bool ptt, size_t waking_chunks)
         /* Full duplex: a muted speaker leaves no echo to converge on, so it holds the mic shut for none (half duplex
          * keeps the mic shut while Muse talks, as it always has). */
         bool echo = !c.gate.full_duplex || (muse_settings_speaker_on() && !muse_motion_quiet());
-        if (n) muse_vc_gate_playout(&c.gate, echo ? out : silence, n, now, CALL_SPEAKER_LAG_US);
+        int16_t post_eq[MUSE_AUDIO_CHUNK];
+        const int16_t *gate_pcm = echo ? out : silence;
+        if (n && echo) {
+            muse_audio_speaker_preview(out, post_eq, n);
+            gate_pcm = post_eq;
+        }
+        if (n) muse_vc_gate_playout(&c.gate, gate_pcm, n, now, CALL_SPEAKER_LAG_US);
         esp_err_t written = muse_audio_write(n ? out : silence, n ? n : MUSE_AUDIO_CHUNK);
 #if CONFIG_LV_USE_SNAPSHOT
         int64_t write_at = esp_timer_get_time();

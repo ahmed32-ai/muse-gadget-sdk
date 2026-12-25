@@ -334,6 +334,7 @@ static muse_spk_eq_cfg_t s_eq_cfg;
 static volatile bool s_eq_cfg_init;
 static uint32_t s_eq_gen = 2;
 static float s_default_hpf_hz;
+static muse_spk_eq_cfg_t s_eq_committed;
 #ifdef ESP_PLATFORM
 static const char *TAG = "muse_spk_dsp";
 static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -512,6 +513,7 @@ static void eq_cfg_ready(void)
     CFG_LOCK();
     if (!s_eq_cfg_init) {
         s_eq_cfg = cfg;
+        s_eq_committed = cfg;
         s_eq_cfg_init = true;
     }
     CFG_UNLOCK();
@@ -548,8 +550,11 @@ bool muse_spk_eq_preview(const muse_spk_eq_cfg_t *c)
 
 bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c)
 {
-    muse_spk_eq_cfg_t old;
-    muse_spk_eq_config(&old, NULL);
+    eq_cfg_ready();
+    CFG_LOCK();
+    muse_spk_eq_cfg_t old = s_eq_committed;
+    CFG_UNLOCK();
+    (void)old;
     if (!muse_spk_eq_preview(c)) {
         return false;
     }
@@ -571,6 +576,9 @@ bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c)
         return false;
     }
 #endif
+    CFG_LOCK();
+    s_eq_committed = *c;
+    CFG_UNLOCK();
     return true;
 }
 

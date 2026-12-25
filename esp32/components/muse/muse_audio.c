@@ -712,6 +712,18 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
     return err;
 }
 
+void muse_audio_speaker_preview(const int16_t *mono, int16_t *preview, size_t frames)
+{
+    if (!mono || !preview || !frames) {
+        return;
+    }
+    memcpy(preview, mono, frames * sizeof(*preview));
+    if (muse_board->speaker_equalizer && s_eq) {
+        muse_spk_eq_t preview_eq = *s_eq;
+        muse_spk_eq_process(&preview_eq, preview, frames, MUSE_AUDIO_RATE);
+    }
+}
+
 void muse_audio_write_end(void)
 {
     if (s_chain || s_eq) {

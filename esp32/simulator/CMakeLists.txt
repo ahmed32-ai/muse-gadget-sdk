@@ -257,6 +257,7 @@ target_sources(muse_simulator PRIVATE
     "${MUSE_COMPONENT_DIR}/muse_icons.c"
     "${MUSE_COMPONENT_DIR}/muse_type.c"
     "${MUSE_COMPONENT_DIR}/muse_settings_ui.c"
+    "${MUSE_COMPONENT_DIR}/muse_spk_dsp.c"
     "${MUSE_COMPONENT_DIR}/muse_keypad.c"
     "${MUSE_COMPONENT_DIR}/muse_passcode_core.c"
     "${MUSE_COMPONENT_DIR}/muse_passcode.c"

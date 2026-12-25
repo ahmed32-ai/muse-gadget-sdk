@@ -349,13 +349,14 @@ static lv_obj_t *s_spk_sw, *s_vol_val, *s_vol_sl, *s_gain_val, *s_gain_sl, *s_br
 static lv_obj_t *s_eq_sl[MUSE_SPK_EQ_BANDS + 1], *s_eq_val[MUSE_SPK_EQ_BANDS + 1];
 static int s_eq_saved[MUSE_SPK_EQ_BANDS + 1];
 static lv_obj_t *s_eq_spk_sw, *s_eq_vol_sl, *s_eq_vol_val;
+static int s_eq_vol_saved;
 static const char *const EQ_BAND_LABELS[MUSE_SPK_EQ_BANDS] = {
     "Bass (100 Hz)", "Low-mid (300 Hz)", "Mid (1 kHz)", "Presence (3 kHz)", "Treble (6 kHz)",
 };
 static const char *const EQ_BAND_NAMES[MUSE_SPK_EQ_BANDS + 1] = {
     "bass", "lowmid", "mid", "presence", "treble", "boost",
 };
-static bool s_vol_live, s_gain_live;   /* a drag set it live and hasn't ended (saved or put back) */
+static bool s_vol_live, s_gain_live, s_eq_vol_live;   /* a drag set it live and hasn't ended (saved or put back) */
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
@@ -1033,6 +1034,10 @@ static void drop(lv_obj_t *p)
     }
     if (p == s_sound) {
         s_vol_live = s_gain_live = false;
+    }
+    if (p == s_eq && s_eq_vol_live) {
+        muse_audio_set_volume(muse_settings_volume());
+        s_eq_vol_live = false;
     }
 #if CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_PIXEL_AVATAR
     if (p == s_avatar_sources) s_avatar_source_error = NULL;
@@ -2217,9 +2222,26 @@ static const page_t EQ;
 
 static void on_eq_volume(lv_event_t *e)
 {
-    int value = lv_slider_get_value(lv_event_get_target(e));
+    lv_obj_t *target = lv_event_get_target(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        s_eq_vol_saved = muse_settings_volume();
+        s_eq_vol_live = true;
+        return;
+    }
+    int value = lv_slider_get_value(target);
+    if (code == LV_EVENT_PRESS_LOST) {
+        lv_slider_set_value(target, s_eq_vol_saved, LV_ANIM_OFF);
+        value = s_eq_vol_saved;
+        s_eq_vol_live = false;
+        muse_audio_set_volume(s_eq_vol_saved);
+    } else if (code == LV_EVENT_RELEASED) {
+        s_eq_vol_live = false;
+    } else {
+        s_eq_vol_live = true;
+    }
     set_val(s_eq_vol_val, "%d%%", value);
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+    if (code == LV_EVENT_RELEASED) {
         muse_settings_set_volume(value);
         muse_voice_request_chirp();
     } else {

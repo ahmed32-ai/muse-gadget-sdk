@@ -116,6 +116,7 @@ before adding a feature to one.
 | Waveshare ESP32-S3-Touch-LCD-3.49 V2 | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-s3-lcd349` | `tools/muse/board.sh build lcd349` |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 | `esp32p4` | `devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd35` | `tools/muse/board.sh build p4lcd35` |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 (experimental) | `esp32p4` | `devices/sdkconfig.muse;devices/sdkconfig.muse-waveshare-p4-lcd43` | `tools/muse/board.sh build p4lcd43` |
+| M5Stack Tab5 (experimental) | `esp32p4` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-tab5` | `tools/muse/board.sh build tab5` |
 | SpotPear ESP32-AI-1.28 v1.0 (experimental) | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-spotpear-esp32-ai-128` | `tools/muse/board.sh build spotpear` |
 | VIEWE SmartRing-Plus | `esp32s3` | `devices/sdkconfig.muse;devices/sdkconfig.muse-viewe-smartring-plus` | `tools/muse/board.sh build smartring-plus` |
 | M5Stack StickC Plus2 | `esp32` | `devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-stickc-plus2` | manual |
@@ -222,7 +223,7 @@ firmware files, controls and validation limits.
 
 ### Boards with the full UI, by hand
 
-`tools/muse/board.sh build|flash <s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|esp-vocat-1.2|p4lcd35|p4lcd43|rorolee|lcd19|smartring-plus|s3lcd35|k10|opengnd-sku01> [SERIAL|PORT]`
+`tools/muse/board.sh build|flash <s3|s3-gadget|s3-video|s3n|s3-18|s3-216|s3-206|rlcd42|185b|185c|143c|143|146|lilygo175|tembed-cc1101|mosaico|aipi|atk-box|atk-box2|box3|c6|c6-206|c6ble|watcher|watcher-gadget|watcher-video|sticks3|crowpanel-43|plus2|cardputer-adv|atoms3|stopwatch|stopwatch-video|triviapod|l2|xiao147|xiao-amoled-205|xiao-amoled-175|xiao-amoled-216|cores3|cores3lite|core2|fnk0104b|jc3248w535|lcd7|lcd128|lcd349|spotpear|vn183|ai-passport|ostb-echoear-2st|esp-vocat-1.2|p4lcd35|p4lcd43|tab5|rorolee|lcd19|smartring-plus|s3lcd35|k10|opengnd-sku01> [SERIAL|PORT]`
 builds one board in `build-muse-<profile>/` (`board.sh dir BOARD` prints that directory), logs to `muse_build.log` there
 (an esptool flash to `muse_flash.log`), and clears `managed_components/` before and
 after so it doesn't clash with other boards. When flashing, it finds the
@@ -279,7 +280,9 @@ more, except the StickS3, StickC Plus2, Cardputer ADV and v1.1, AtomS3, AI Passp
 `partitions_muse_8mb.csv`.
 
 On the Watcher, rotation opens and pages through the latest reply. A short
-wheel click sleeps/wakes; a 300 ms hold starts push-to-talk. Pairing still
+wheel click sleeps/wakes; a 300 ms hold starts push-to-talk. With live calls
+(`MUSE_AEC=1`), letting go within 250 ms of that starts a call
+(`docs/software-aec.md`), and a click in the call hangs up. Pairing still
 confirms on the initial press, never on a hold's push-to-talk.
 With the camera built in (`CONFIG_MUSE_PHOTO_NOTES`) and Photo with voice
 notes turned on in Settings, that hold also takes a photo, which
@@ -348,7 +351,7 @@ flash size and status backend.
 
    | Descriptor | Board |
    |---|---|
-   | Espressif `303a:1001`, "USB JTAG/serial debug unit" | the chip's own USB: C3, C5, C6, C61, S3 and the S3 boards with the full UI. Its serial number is the MAC |
+   | Espressif `303a:1001`, "USB JTAG/serial debug unit" | the chip's own USB: C3, C5, C6, C61, S3 and the S3 boards with the full UI, and the M5Stack Tab5's P4. Its serial number is the MAC |
    | Espressif `303a:8120` | M5Stack AtomS3 still running its stock UiFlow firmware |
    | CH340 (`1a86:7523`) | ideaspark, CYD, SenseCAP Indicator, reTerminal E1001 and E1002 |
    | CH340 (`1a86:7522`) | Elecrow CrowPanel Advance 4.3 V1.3 |
@@ -390,7 +393,7 @@ flash size and status backend.
    | `boot` (`BOOT` on the C6 1.8 since the v1.0 UI) | Waveshare ESP32-C6-Touch-AMOLED-1.8 or 2.06, the ESP32-S3-Touch-AMOLED-1.75, 1.8, 2.06, 1.43C or 1.43, the LilyGO T-Display-S3 AMOLED 1.75, the Elecrow CrowPanel Advance 4.3, the Guition JC3248W535, the Waveshare ESP32-S3-Touch-LCD-1.85B or 3.49, the VN ESP32-S3 1.83-inch NV3023, the Deotaland RoRoLee, the Waveshare ESP32-S3-Touch-LCD-1.9, the Waveshare ESP32-S3-Touch-LCD-3.5, the Espressif ESP32-S3-BOX-3, the Freenove FNK0104B or the SpotPear ESP32-AI-1.28 v1.0 — tell the C6 boards by their target (`esp32c6`), and each board by the `muse: board:` line a reset logs |
    | `BOOT` | Waveshare ESP32-S3-Touch-LCD-1.46 or 1.85C, or the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 or 4.3 — tell the P4s by their target (`esp32p4`) and each other by `flash-id` (16 MB on the 3.5, 32 MB on the 4.3), and the S3 boards by the `muse: board:` line a reset logs |
    | `screen` | Waveshare ESP32-S3-Touch-LCD-7 or ESP32-S3-Touch-LCD-1.28 — tell them apart by the `muse: board:` line a reset logs |
-   | `screen microphone` | OSTB EchoEar-2ST, Espressif ESP-VoCat v1.2, or VIEWE SmartRing-Plus — tell them apart by the `muse: board:` line a reset logs |
+   | `screen microphone` | OSTB EchoEar-2ST, Espressif ESP-VoCat v1.2, VIEWE SmartRing-Plus, or M5Stack Tab5 (`esp32p4`) — tell them apart by the `muse: board:` line a reset logs |
    | `middle` | M5Stack Core2 |
    | `ok` | FoloToy AI Passport |
    | `AI` | Espressif ESP-Mosaico |
@@ -1064,6 +1067,18 @@ builds, the DevKitC-1 default included, don't have the option and don't change.
   board's press gestures, the StopWatch's push-to-talk ones included: for a
   device's own wake word, say. Ask for one with `muse_input_call()` (any
   task), which also wakes the screen and a voice task resting on battery.
+  On the full UI `CONFIG_MUSE_WAKEWORD_STARTS_CALL` (off by default;
+  `MUSE_WAKEWORD=1 MUSE_CALLS=1 tools/muse/board.sh build|flash <board>`,
+  `devices/sdkconfig.muse-realtime-voice`) makes the wake word ask for one in
+  place of a voice note (`muse_wakeword_glue.c`), so Muse answers aloud: a
+  voice note's reply is a caption in silence. The call starts at the wake, not
+  once speech follows it, so a false wake streams the mic until the call ends
+  (the idle limit in quiet, the length limit while speech keeps it going).
+  The wake's ask (`muse_input_call_wake()`) carries the disable generation:
+  turning listening off (Settings, `wake.off`, Muse's `wakeword.disable`)
+  drops the call wherever it waits to start and hangs it up once it runs, as
+  for a hands-free note. A wake on a locked gadget starts no note in the call's
+  place. Tested on the SenseCAP Watcher.
   A locked gadget starts no call: the keypad opens with "Unlock to call", as
   for a call press. The call takes the speaker from a client's playback. One that comes while
   the voice task is busy (a voice-note reply, which stops for it as for a
@@ -1180,7 +1195,7 @@ Keep within the session's bounds:
   Queued body bytes are capped at 16 KB with PSRAM and 4 KB without, and
   `noise_ctrl_req_send()` waits up to `wait_ms` for room.
 - Each response frame has to fit the session's inbound buffer (12 KB, 17 KB on
-  Muse boards without PSRAM other than the AtomS3 and AI Passport, and the CYD). A larger one ends the whole session,
+  Muse boards without PSRAM other than the AtomS3, and the CYD). A larger one ends the whole session,
   which reconnects, and the request with `NOISE_CTRL_REQ_TOO_LARGE`. Ask for
   responses that stay under it: read large files in ranges
   (`noise_ctrl_req_max_body()` bytes each).
@@ -1739,7 +1754,7 @@ its constants.
   report until the reports' gap (80 ms) has passed with nothing new, then
   the finger is up, and end a press past it, as lost if a read failed in it, and after a failed read take nothing new as a lift
   only once reads that worked have shown nothing new for that gap; on the S3
-  1.46 and the Watcher, whose touch is polled on a task of its own, a finger
+  1.46, the Watcher and the M5Stack Tab5, whose touch is polled on a task of its own, a finger
   lifts only once polls that worked have come back empty for the lift time,
   counted from the first of them, none more than half the lift time after the
   one before, so a gap in the polls is no empty time, and from boot or after
@@ -4066,9 +4081,13 @@ For app authoring and the guide to send Muse, see
   lit through thinking and responding until done, and the sleep timer starts
   again at done or error. A client's start_mic wakes a dark panel as its
   capture starts (the ring in sight), and nothing sleeps while the mic
-  captures; the phone's assistant_state alone never wakes a dark panel nor
-  holds a lit one past its usual timeout (the user may be chatting on the
-  phone). A reply on the gadget, a client's stream_audio reaching the
+  captures or a call is up: not the timeout, a button, the console, the
+  Watcher camera build's click, nor Settings > Display > Sleep now or the
+  button menu's (muse_state refuses every sleep while `muse_input.c`'s
+  `mic_live()` says so: `muse_state_set_sleep_veto()`); a call that comes up on a
+  dark screen lights it. The phone's assistant_state alone never wakes a
+  dark panel nor holds a lit one past its usual timeout (the user may be
+  chatting on the phone). A reply on the gadget, a client's stream_audio reaching the
   speaker or subtitles' band on screen (`muse_voice_reply_holds_panel()`),
   holds a lit panel the same way until it ends, then the usual timeout runs
   from its end; it never wakes a dark one. Subtitles' state 1 wakes it
@@ -4303,7 +4322,8 @@ Where the ESP32 firmware adds to or departs from the common gadget behavior:
   Lite** (its charge line can't tell done from unplugged), the **VN ESP32-S3
   1.83-inch NV3023** (its line only says charging), the **Freenove
   FNK0104B** and the **Waveshare ESP32-S3-Touch-AMOLED-1.85C** (no charge
-  line). Boards with no battery reading or no USB sense (StickC Plus2, AI
+  line), and the **M5Stack Tab5** (the IP2326's status line marks only some
+  charge stages). Boards with no battery reading or no USB sense (StickC Plus2, AI
   Passport, S3-Touch-LCD-1.28, and those without `read_power`) hide the
   setting and time out normally.
 - **Stack-Chan's body 5 V** (`board_m5stack_stackchan.c` `body_power_on()`): the
@@ -4341,6 +4361,40 @@ Where the ESP32 firmware adds to or departs from the common gadget behavior:
   `tests/test_stackchan_body_power.py` runs it
   against fake chips and a fake of the driver, with write and read faults
   injected and lost writes taking their timeouts.
+- **Stack-Chan's Muse moves and light** (`CONFIG_MUSE_STACKCHAN_COMMANDS`,
+  not beside the apps; `boards/stackchan_commands.h`,
+  `boards/stackchan_moves.c`): `stackchan.look`, `stackchan.gesture` and
+  `stackchan.lights` queue plans under a spinlock and answer at once (a move
+  with `starts_in_ms` and `duration_ms`, estimates); the reply is built
+  before the plan is queued. The motion task stays the servos' and LEDs'
+  only writer and follows the plans: a goal every loop, inside the fixed
+  window and the runtime pitch limits, each pitch goal through the stall
+  check (its read first, then the goals, unless the screen went dark,
+  listening began or a power-off was asked during it); torque taken for a
+  plan (with torque off, from the pose both servos report), and afterwards
+  the mode's own (idle's settle lets it go). The battery's verdict is
+  published, and a low one cancels the plans, under the same lock the calls
+  queue under. A dark screen wakes for a command (it wakes it before it
+  queues, ending what was planned before it went dark, and going dark
+  cancels only while the screen is still dark under the lock); going dark, a
+  power-off (cancelled in its park, before the acknowledgement) and a low
+  battery end the plans, and listening ends and refuses head moves from the
+  talk press on (`muse_mic_ring_on()`, before the mode turns to listening;
+  decided under the plans' lock with the state as it is then, as the
+  commands are, so a talk that ended meanwhile leaves the next turn's move;
+  the head and the patterns hold their last goals meanwhile; the light still
+  works). A command that wakes the screen ends the plans from before it went
+  dark before it wakes it; every cancel moves a generation, and a frame
+  computed before one (a stall read out, say) is dropped, its pose tries
+  started again. Idle's LED dark keeps its own count, which Muse's moves
+  don't hold up. Muse's
+  colour, at most 168 of 255, holds the patterns' LED writes off until it
+  ends; LEDs still showing it, or a black that didn't go, go dark however it
+  ends, written again until the write goes. The lights answer that the LEDs
+  have no power when the body's 5 V isn't on (`body_power_on()` above), and
+  both commands give the power fault when the body's power couldn't be
+  confirmed at boot. The plans' pitch window follows the stall limits: a
+  move after a stall sets out from where the limit stopped the head.
 
 ## Tests
 

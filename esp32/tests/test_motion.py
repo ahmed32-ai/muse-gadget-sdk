@@ -51,9 +51,15 @@ class MotionTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
-        tmp = Path(cls.tmp.name)
-        (tmp / "freertos").mkdir()
-        (tmp / "sdkconfig.h").write_text("#define CONFIG_MUSE_MOTION_GESTURES 1\n")
+        cls.binary = cls.build(Path(cls.tmp.name) / "gestures", rotation=False)
+        # Display > Orientation's Auto (CONFIG_MUSE_SCREEN_ROTATION) beside the gestures.
+        cls.rotation_binary = cls.build(Path(cls.tmp.name) / "rotation", rotation=True)
+
+    @staticmethod
+    def build(tmp, rotation):
+        (tmp / "freertos").mkdir(parents=True)
+        (tmp / "sdkconfig.h").write_text(
+            "#define CONFIG_MUSE_MOTION_GESTURES 1\n" + ("#define CONFIG_MUSE_SCREEN_ROTATION 1\n" if rotation else ""))
         (tmp / "esp_err.h").write_text(
             '#include "' + str(ROOT / "tests/pmu_fakes/esp_err.h") + '"\n'
             '#define ESP_ERR_NOT_FOUND 0x105\n#define ESP_ERR_NOT_FINISHED 0x10c\n')
@@ -62,7 +68,8 @@ class MotionTests(unittest.TestCase):
         (tmp / "esp_log.h").write_text("#define ESP_LOGW(...) ((void)0)\n")
         (tmp / "muse_settings.h").write_text(
             "#include <stdbool.h>\nbool muse_settings_lift_wake(void);\n"
-            "bool muse_settings_face_down_quiet(void);\n")
+            "bool muse_settings_face_down_quiet(void);\n"
+            + ("int muse_settings_orientation(void);\nint muse_settings_upright(void);\n" if rotation else ""))
         (tmp / "muse_board.h").write_text(
             '#pragma once\n#include "esp_err.h"\n#include "muse_motion_core.h"\n'
             'typedef struct { esp_err_t (*motion_enable)(bool); '
@@ -81,23 +88,27 @@ class MotionTests(unittest.TestCase):
             extract_c_function(audio, "static esp_err_t speaker_write(")
             + "\n"
             + extract_c_function(audio, "esp_err_t muse_audio_write_chained("))
-        cls.binary = tmp / "motion"
+        binary = tmp / "motion"
         built = subprocess.run([
             *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-Wno-unused-parameter", *sanitizer_flags(),
             "-I", str(tmp), "-I", str(MUSE), "-I", str(MUSE / "boards"),
             "-I", str(ROOT / "tests/pmu_fakes"), str(ROOT / "tests/motion_harness.c"),
             str(MUSE / "muse_motion_core.c"), str(tmp / "muse_motion.c"),
-            str(MUSE / "boards/qmi8658_motion.c"), "-lm", "-o", str(cls.binary),
+            str(MUSE / "boards/qmi8658_motion.c"), "-lm", "-o", str(binary),
         ], capture_output=True, text=True)
         if built.returncode:
             raise AssertionError(built.stdout + built.stderr)
+        return binary
 
     def test_face_up_pickup_gradual_tilt_noise_stale_samples_and_clock_rollover(self):
         subprocess.run([str(self.binary), "core"], check=True)
 
     def test_opt_in_quiet_recovery_poll_budget_and_sensor_failure(self):
         subprocess.run([str(self.binary), "runtime"], check=True)
+
+    def test_auto_orientation_keeps_the_sensor_on_and_a_switch_back_on_retries_it_after_a_fault(self):
+        subprocess.run([str(self.rotation_binary), "rotation"], check=True)
 
     def test_sensor_identity_configuration_signed_samples_and_i2c_errors(self):
         subprocess.run([str(self.binary), "driver"], check=True)

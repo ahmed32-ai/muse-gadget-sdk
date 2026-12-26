@@ -58,8 +58,9 @@ class StopWatchPTT(unittest.TestCase):
         # phone instead.
         # Board 5: a touch board with the phone video view (CONFIG_MUSE_VIDEO), its input only.
         # (0, 0, 1): BLE audio with neither apps (the capability registry) nor sound.play, as the BLE-only C6's.
+        # Board 6: the SenseCAP Watcher with live calls (its wheel), its voice task.
         for board, realtime, ble in ((1, 1, 0), (0, 1, 0), (1, 0, 0), (0, 0, 0), (2, 0, 0), (3, 0, 0),
-                                     (4, 0, 0), (5, 0, 0), (1, 1, 1), (1, 0, 1), (1, 0, 2), (0, 0, 1)):
+                                     (4, 0, 0), (5, 0, 0), (1, 1, 1), (1, 0, 1), (1, 0, 2), (0, 0, 1), (6, 1, 0)):
             stage = Path(cls.tmp.name) / f'{board}-{realtime}-{ble}'
             stage.mkdir()
             # Byte-identical production units/headers. No function extraction or
@@ -68,6 +69,9 @@ class StopWatchPTT(unittest.TestCase):
                 shutil.copyfile(source, stage / source.name)
             for name in ('muse_voice.c', 'muse_input.c', 'muse_settings.c'):
                 shutil.copyfile(MUSE / name, stage / name)
+            if board == 6:
+                (stage / 'boards').mkdir()   # the camera build's (CONFIG_MUSE_WATCHER_CAMERA)
+                shutil.copyfile(MUSE / 'boards/watcher_camera.h', stage / 'boards/watcher_camera.h')
             # Independent UI/core workers can validate against the agreed header
             # before integration. Normal runs always use this checkout's header.
             api_header = os.environ.get('MUSE_PTT_API_HEADER')
@@ -83,6 +87,7 @@ class StopWatchPTT(unittest.TestCase):
                 f'#define CONFIG_MUSE_BOARD_M5STACK_STOPWATCH {int(board == 1)}\n'
                 f'#define CONFIG_MUSE_BOARD_M5STACK_STOPWATCH_FAMILY {int(board == 1)}\n'
                 f'#define CONFIG_MUSE_BOARD_AI_PASSPORT {int(board == 2)}\n'
+                f'#define CONFIG_MUSE_BOARD_SENSECAP_WATCHER {int(board == 6)}\n'
                 f'#define CONFIG_MUSE_REALTIME_VOICE {realtime}\n'
                 # The firmware's per-call hooks: the StopWatch's call build only (muse_ptt_handsfree_hook.c).
                 f'#define CONFIG_MUSE_REALTIME_VOICE_CALL_HOOKS {int(board == 1 and realtime == 1 and not ble)}\n'
@@ -113,7 +118,8 @@ class StopWatchPTT(unittest.TestCase):
             # The tick's body may sit in its own function (timed under CONFIG_MUSE_PERF).
             body = function('frame_tick_body') if 'static void frame_tick_body(' in ui else ''
             (stage / 'muse_ptt_frame.inc').write_text(body + function('frame_tick'))
-            kinds = ('voice',) if ble else ('input',) if board == 5 else ('voice', 'input', 'settings', 'frame')
+            kinds = (('voice',) if ble or board == 6 else ('input',) if board == 5
+                     else ('voice', 'input', 'settings', 'frame'))
             for kind in kinds:
                 source = ROOT / f'tests/muse_ptt_{kind}_harness.c'
                 out = stage / kind
@@ -164,6 +170,15 @@ class StopWatchPTT(unittest.TestCase):
                 result = subprocess.run([*command, *hook_lib, '-lm', '-o', str(out)], capture_output=True, text=True)
                 if result.returncode:
                     raise AssertionError(result.stdout + result.stderr)
+                if kind == 'voice' and board == 6:
+                    # With the camera (CONFIG_MUSE_WATCHER_CAMERA): a wheel click sleeps a moment later, a second
+                    # click opening the camera instead.
+                    camera = stage / 'voice_camera'
+                    result = subprocess.run([*command, '-DCONFIG_MUSE_WATCHER_CAMERA=1', '-lm', '-o', str(camera)],
+                                            capture_output=True, text=True)
+                    if result.returncode:
+                        raise AssertionError(result.stdout + result.stderr)
+                    cls.binaries[('voice_camera', board, realtime)] = camera
                 if hook_lib:
                     # Without the firmware's hook the link fails, naming it: no default stands in for it.
                     cls.handsfree_unlinked = subprocess.run([*command, '-lm', '-o', str(stage / 'voice_nohook')],
@@ -307,6 +322,15 @@ class StopWatchPTT(unittest.TestCase):
 
     def test_an_apps_next_tone_plays_after_a_clients_reply_its_tone_stopped_for(self):
         self.run_case('voice', 342, board=1, realtime=0, ble=1)
+
+    def test_a_power_off_cuts_an_apps_sound_and_tone(self):
+        self.run_case('voice', 343, board=1, realtime=0)
+
+    def test_an_apps_sound_asked_for_during_a_power_off_is_refused(self):
+        self.run_case('voice', 344, board=1, realtime=0)
+
+    def test_an_apps_sound_plays_after_a_power_off_called_off(self):
+        self.run_case('voice', 345, board=1, realtime=0)
 
     def test_a_sound_play_clip_is_queued_for_its_owner_and_session(self):
         # Played whole; refused while another waits, muted, for an earlier owner or a session that has gone, or
@@ -799,6 +823,16 @@ int main(void)
         self.run_case('voice', 85)
         self.run_case('voice', 85, board=0)
 
+    def test_a_wake_words_call_never_opens_the_mic_once_listening_is_off(self):
+        # The wake's ask carries its disable generation: once listening is turned off since (Settings, wake.off,
+        # Muse's wakeword.disable), the call is dropped queued (350), kept (351), asked for mid-reply (352: no reply
+        # stops for it) or waiting for Wi-Fi (353), and hung up running (354). Any other call runs on (355), and a
+        # wake's own with listening on starts (356).
+        for board in (1, 0):
+            for scenario in range(350, 357):
+                with self.subTest(board=board, scenario=scenario):
+                    self.run_case('voice', scenario, board=board)
+
     def test_a_call_asked_for_while_wifi_naps_waits_for_it_bounded(self):
         for scenario in (219, 220, 222, 223, 224, 225, 226, 227, 228, 229):
             with self.subTest(scenario=scenario):
@@ -1080,6 +1114,46 @@ int main(void)
                 self.run_case('voice', scenario, realtime=0)
                 self.run_case('voice', scenario, ble=1)
                 self.run_case('voice', scenario, realtime=0, ble=1)
+
+    def test_the_watchers_wheel_tap_starts_a_call(self):
+        # The Watcher's wheel posts its press only once held 300 ms (a click sleeps). With live calls, letting go
+        # within the voice task's hold threshold of that is the tap that starts a call, hands-free (55); holding on
+        # records a voice note (56). Through the input task's own wheel code into the voice task.
+        for scenario in (55, 56):
+            with self.subTest(scenario=scenario):
+                self.run_case('voice', scenario, board=6)
+
+    def test_a_wheel_click_in_a_watcher_call_hangs_up_and_never_darkens_it(self):
+        # "In a call, press to hang up": a ~100 ms wheel click in the Watcher's hands-free call (a click that sleeps
+        # the screen out of a call) ends the call within 40 ms of letting go, and the screen, with the capture ring
+        # on it, is never dark while the call's mic is open. Once the call is over a click sleeps the screen again.
+        # With the camera too, whose click sleeps a moment later (a second click opens the camera).
+        for kind in ('voice', 'voice_camera'):
+            with self.subTest(kind=kind):
+                self.run_case(kind, 57, board=6)
+
+    def test_nothing_darkens_the_screen_over_a_live_mic(self):
+        # A button, the console's sleep or the camera's deferred click (set_asleep()), and Settings > Display > Sleep
+        # now or the button menu's (muse_state_set_asleep(true) straight, under muse_input_start()'s veto): no sleep
+        # while a call is up or any capture runs (the ring on), as for a toggled note; otherwise the screen sleeps as
+        # before.
+        for board, realtime in ((1, 1), (0, 0), (6, 1)):
+            with self.subTest(board=board, realtime=realtime):
+                self.run_case('voice', 58, board=board, realtime=realtime)
+
+    def test_a_call_that_comes_up_on_a_dark_screen_lights_it(self):
+        for board in (1, 0, 6):
+            with self.subTest(board=board):
+                self.run_case('voice', 59, board=board)
+
+    def test_settings_sleep_now_never_darkens_a_live_call(self):
+        # Settings > Display > Sleep now a few reads into a hands-free Wi-Fi call: its button calls
+        # muse_state_set_asleep(true) straight, not the input task's set_asleep(), and the screen, with the capture
+        # ring on it, stays lit while the call's mic is open. Once the call is over it sleeps. On the StopWatch, a
+        # Wi-Fi board with live calls and the Watcher.
+        for board in (1, 0, 6):
+            with self.subTest(board=board):
+                self.run_case('voice', 60, board=board)
 
     def test_a_press_starts_a_handsfree_call_when_the_firmware_asks(self):
         # muse_voice_call_handsfree() says yes: the press's call is hands-free (no holding, its release doesn't end

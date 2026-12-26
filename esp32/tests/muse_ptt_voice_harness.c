@@ -156,6 +156,12 @@ static void push(muse_ptt_t type) { muse_input_event_t e = {.type=type, .epoch=m
  * opening), and the talk key is let go at this time (posted as the input task
  * would, with its own time, even in the middle of a read). */
 static int64_t first_read_us, up_at_us;
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* 55-57: the Watcher's wheel is let go at this time, through the input task's own wheel code. */
+static int64_t wheel_up_at_us;
+#endif
+/* 57, 59: reads the call's mic took while the screen, and the capture ring on it, was dark. */
+static int dark_call_reads;
 static int fail_until_frame;   /* reads fail (the codecs not open yet) up to this frame */
 BaseType_t xQueueSend(QueueHandle_t q, const void *p, TickType_t t) {
     (void)t;
@@ -243,7 +249,20 @@ bool muse_state_asleep(void) { return sleep_state; }
 static int wakes;
 static int input_nudges;
 void xTaskNotifyGive(TaskHandle_t t) { (void)t; ++input_nudges; }   /* muse_input_wake nudging the input task */
-void muse_state_set_asleep(bool v) { if (sleep_state && !v) ++wakes; sleep_state=v; }
+static bool (*sleep_veto)(void);   /* muse_input_start()'s (58, 60) */
+void muse_state_set_sleep_veto(bool (*fn)(void)) { sleep_veto = fn; }
+/* As muse_state.c: a sleep its veto says no to changes nothing, whoever asks (the real one under Settings > Display >
+ * Sleep now: simulator/tests/sleep_now_harness.c). */
+void muse_state_set_asleep(bool v) {
+    if (v && sleep_veto && sleep_veto()) return;
+    if (sleep_state && !v) ++wakes;
+    sleep_state=v;
+}
+/* muse_input_start()'s tasks: never run here (the scenarios drive the voice task and the input's own code). */
+BaseType_t xTaskCreate(void (*fn)(void *), const char *name, unsigned stack, void *arg, unsigned prio, TaskHandle_t *t) {
+    if (t) *t = (TaskHandle_t)&queue;
+    return pdPASS;
+}
 static bool own_turn;
 void muse_state_set_own_turn(bool v) { own_turn=v; }
 bool muse_state_own_turn(void) { return own_turn; }
@@ -380,7 +399,7 @@ static bool tap_in_reply;   /* the talk key is tapped while the reply plays (241
 bool muse_chat_incoming(void) {
     if (reply_waiting) { reply_waiting = false; incoming_seq = ++order_seq; clock_us += reply_turn_us; }
     if (tap_in_reply && incoming_seq) { tap_in_reply = false; push(MUSE_PTT_DOWN); push(MUSE_PTT_UP); }
-    return (scenario==87 || scenario==88 || scenario==90 || scenario==52) && !late_replies++;
+    return (scenario==87 || scenario==88 || scenario==90 || scenario==52 || scenario==352) && !late_replies++;
 }
 /* One scripted way for chat_reply() to end, arriving after a long turn (142). */
 static muse_chat_ev_t chat_end = MUSE_CHAT_EV_NONE;
@@ -421,12 +440,15 @@ size_t muse_chat_turn_read(int16_t *p,size_t n,int ms) {
         static int tapped;
         if (!tapped++) { post(MUSE_PTT_DOWN,true); up_at_us=clock_us+100000; }
         else if (tapped > 20) chat_end=MUSE_CHAT_EV_DONE;
-    } else if (scenario>=87 && scenario<=90) {
-        /* a call asked for mid-reply (88: of an older input epoch; 90: a press right after it); the reply would end
-         * a while later */
+    } else if ((scenario>=87 && scenario<=90) || scenario==352) {
+        /* a call asked for mid-reply (88: of an older input epoch; 90: a press right after it; 352: the wake word's,
+         * with listening turned off, and on again, since its wake); the reply would end a while later */
         static int after_call;
         if (!after_call++) {
             muse_input_event_t e={.type=MUSE_PTT_CALL,.epoch=muse_input_call_epoch()-(scenario==88),.at_us=clock_us};
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+            if (scenario==352) { e.synthetic=true; e.disables=wanted_disables++; }
+#endif
             xQueueSend(&queue,&e,0);
             if (scenario==90) post(MUSE_PTT_DOWN,false);
         } else if (after_call > 20) chat_end=MUSE_CHAT_EV_DONE;
@@ -543,7 +565,7 @@ muse_voice_call_ev_t muse_voice_call_event_detail(char *p,size_t n,bool *local) 
         say_again_event=true; return MUSE_VOICE_CALL_EV_SAY_AGAIN;
     }
     if (!ended_event && ((need_end && scenario!=7) ||
-                         (frame>=(scenario==1?22:scenario==29?300:scenario==230||scenario==231?60:(scenario>=82 && scenario<=84) || scenario==96 || scenario==221?120:16) &&
+                         (frame>=(scenario==1?22:scenario==29?300:scenario==230||scenario==231?60:(scenario>=82 && scenario<=84) || scenario==96 || scenario==221 || scenario==57?120:16) &&
                           scenario!=7) ||
                          (scenario==3 && frame==2))) {
         *local=need_end;
@@ -590,6 +612,11 @@ esp_err_t muse_audio_read(int16_t *p,size_t n) {
         clock_us+=200000;   /* the voice task busy a moment: it next looks after the wait ran out */
     }
     if(scenario==229 && clock_us-call_asked_us>=10500000) ready=true;   /* Muse back just after it */
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+    if(scenario==353 && frame==5) wanted_disables++;   /* listening off, and on again, while the wake's call waits */
+    if(scenario==353 && frame==10) ready=true;          /* then Muse back in reach */
+    if((scenario==354 || scenario==355) && frame==8) wanted_disables++;   /* listening off during the call */
+#endif
 #if CONFIG_MUSE_REALTIME_VOICE
     if(scenario>=224 && scenario<=228 && frame==15) kept_mid_wait=s_call_kept;
 #endif
@@ -693,6 +720,11 @@ esp_err_t muse_audio_read(int16_t *p,size_t n) {
     if (up_at_us && before<up_at_us && up_at_us<=clock_us) {
         int64_t now=clock_us; clock_us=up_at_us; post(MUSE_PTT_UP,false); clock_us=now; up_at_us=0;
     }
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (wheel_up_at_us && before<wheel_up_at_us && wheel_up_at_us<=clock_us) {
+        int64_t now=clock_us; clock_us=wheel_up_at_us; watcher_buttons(MUSE_BTN_TALK_RELEASE); clock_us=now; wheel_up_at_us=0;
+    }
+#endif
     if (up_at_frame && frame==up_at_frame) { up_at_frame=0; post(MUSE_PTT_UP,false); }
     if (down_at_frame && frame==down_at_frame) { down_at_frame=0; post(MUSE_PTT_DOWN,false); up_at_frame=frame+down_up_after; }
     if(scenario>=22 && scenario<=28) {
@@ -1172,6 +1204,71 @@ static void toggle_off_level(float v) {
 }
 #endif
 
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+/* The Watcher's wheel (55, 56), through the input task's own code: its ticks are the harness clock's, there's no
+ * reply to review, and the talk press path it takes finds no pairing prompt, lock or menu. */
+TickType_t xTaskGetTickCount(void) { return clock_us/1000; }
+void muse_review_close(void) {}
+bool muse_review_step(int direction) { (void)direction; return false; }
+bool muse_review_page(char *out, size_t cap, int *page, int *pages) {
+    if (cap) out[0]=0;
+    *page=*pages=0;
+    return false;
+}
+muse_link_state_t muse_link_state(void) { return MUSE_LINK_ONLINE; }
+bool muse_link_confirm_press(uint32_t up_seq) { (void)up_seq; return false; }
+bool muse_link_touch_press(bool talk_key, uint32_t up_seq) { (void)talk_key; (void)up_seq; return false; }
+bool muse_menu_is_open(void) { return false; }
+void muse_menu_key(muse_menu_key_t key) { (void)key; }
+bool muse_passcode_locked_at_press(void) { return false; }
+static esp_err_t wheel_audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic) {
+    (void)spk; (void)mic; return ESP_OK;   /* the Watcher has a speaker and mic: its presses go to the voice task */
+}
+#if CONFIG_MUSE_WATCHER_CAMERA
+static int camera_toggles;   /* a double click's camera view (57 has none) */
+void watcher_camera_preview_toggle(void) { ++camera_toggles; }
+#endif
+/* 57: the input task's own wheel code, polled at every read as its loop polls it (the camera build's click sleeps
+ * from a poll, a moment after it). A ~100 ms click a few reads into the live call; another once the call is over. */
+static int call_frame = -1, click_frame = -1, hangup_frame = -1, after_frame = -1;
+static void wheel_in_call(void) {
+    if (wheel_up_at_us && wheel_up_at_us <= clock_us) {   /* let go at its own time, between two reads or in one */
+        int64_t now = clock_us; clock_us = wheel_up_at_us; watcher_buttons(MUSE_BTN_TALK_RELEASE); clock_us = now;
+        wheel_up_at_us = 0;
+    }
+    watcher_buttons(0);
+    if (muse_voice_in_call() && sleep_state) ++dark_call_reads;
+    if (starts == 1 && call_frame < 0) call_frame = frame;
+    if (need_end && hangup_frame < 0) hangup_frame = frame;
+    if (call_frame >= 0 && click_frame < 0 && frame == call_frame + 4) {
+        click_frame = frame;
+        watcher_buttons(MUSE_BTN_TALK_PRESS);
+        wheel_up_at_us = clock_us + 100000;
+    }
+    if (click_frame >= 0 && after_frame < 0 && !wheel_up_at_us && !muse_voice_in_call()) {
+        after_frame = frame;   /* the call is over */
+        watcher_buttons(MUSE_BTN_TALK_PRESS);
+        wheel_up_at_us = clock_us + 100000;
+    }
+    if (after_frame >= 0 && frame >= after_frame + 40) longjmp(finish, 5);
+}
+#endif
+static void count_dark_call(void) { if (muse_voice_in_call() && sleep_state) ++dark_call_reads; }
+#if CONFIG_MUSE_REALTIME_VOICE
+/* 60: Settings > Display > Sleep now (its button: muse_state_set_asleep(true)) four reads into the live call. */
+static int sleep_now_frame = -1, call_reads_after_sleep_now, call_first_frame = -1;
+static void sleep_now_in_call(void) {
+    count_dark_call();
+    if (!muse_voice_in_call()) return;
+    if (call_first_frame < 0) call_first_frame = frame;
+    if (sleep_now_frame >= 0) ++call_reads_after_sleep_now;
+    if (sleep_now_frame < 0 && frame == call_first_frame + 4) {
+        sleep_now_frame = frame;
+        muse_state_set_asleep(true);
+    }
+}
+#endif
+
 #if CONFIG_CAPABILITIES_REGISTRY
 /* An app's sound: its lock (one thread here); the speaker setting is speaker_off's, above. */
 SemaphoreHandle_t xSemaphoreCreateMutexStatic(StaticSemaphore_t *b) { return b; }
@@ -1208,6 +1305,11 @@ static void phone_thinks_at_a_glide(void) {
 #endif
 static bool stop_told;
 static void stop_during_last_write(void) { muse_voice_stop_sound(); stop_told = app_dones==1 && !app_played; }
+/* 343: a power-off (or restart) starting as an app's sound plays its first chunk, asked for on the input task. */
+static void shutdown_at_first_write(void) {
+    if(writes!=1) return;
+    input_context=true; muse_voice_shutdown(0); input_context=false;
+}
 static void app_done(void *ctx, bool played, int left) { (void)ctx; ++app_dones; app_played = played; app_left = left; }
 static int depth_at_last_write;
 static int16_t next_pcm[MUSE_AUDIO_CHUNK];
@@ -1285,7 +1387,7 @@ int main(int argc,char **argv) {
     s_pre=calloc(PRE_CAP_CHUNKS,sizeof(*s_pre));
 #if CONFIG_CAPABILITIES_REGISTRY
     if((scenario>=252 && scenario<=254) || scenario==256 || scenario==258 || (scenario>=260 && scenario<=262) ||
-       (scenario>=270 && scenario<=274) || scenario==330 || scenario==331 || (scenario>=334 && scenario<=342)) {
+       (scenario>=270 && scenario<=274) || scenario==330 || scenario==331 || (scenario>=334 && scenario<=345)) {
         /* An app's samples (muse_voice_play_sound), played by the voice task's idle pass. */
         s_sound_mutex = xSemaphoreCreateMutexStatic(&s_sound_mutex_buf);
         static int16_t pcm[2*MUSE_AUDIO_CHUNK];
@@ -1604,6 +1706,57 @@ int main(int argc,char **argv) {
 #else
             assert(0);
 #endif
+        } else if(scenario==343) {
+            /* A power-off starting as an app's buffer plays cuts it and the one queued at its next chunk, each told
+             * cut (EV_SOUND b 0), as it stops Muse's own sound; a tone playing then stops at its next chunk too. */
+            assert(muse_voice_play_sound(pcm,2*MUSE_AUDIO_CHUNK,app_done,NULL));
+            assert(muse_voice_play_sound(pcm,MUSE_AUDIO_CHUNK,app_done,NULL));
+            on_write=shutdown_at_first_write;
+            play_sound();
+            on_write=NULL;
+            if(!(app_dones==2 && !app_played && app_left==0 && !s_sounds && writes==2))
+                fprintf(stderr,"343: dones %d played %d left %d queued %d writes %d\n",
+                        app_dones,app_played,app_left,s_sounds,writes);
+            assert(app_dones==2 && !app_played && app_left==0 && !s_sounds);
+            assert(writes==2);   /* its first chunk and the fade-out */
+            muse_voice_cancel_shutdown();
+            writes=0;
+            assert(muse_voice_request_tone(440,2000,50));
+            on_write=shutdown_at_first_write;
+            play_tone();
+            on_write=NULL;
+            if(!(writes==2 && !s_tone)) fprintf(stderr,"343: tone writes %d\n",writes);
+            assert(writes==2 && !s_tone);   /* its first chunk and the fade-out; the 2 s tone would be 100 writes */
+            muse_voice_cancel_shutdown();
+        } else if(scenario==344) {
+            /* An app's sound or tone asked for during a power-off is refused (ERR_BUSY), so none plays through its
+             * goodbye, as a sound.play clip is refused. */
+            input_context=true; muse_voice_shutdown(0); input_context=false;
+            int queued=muse_voice_play_sound(pcm,2*MUSE_AUDIO_CHUNK,app_done,NULL);
+            bool toned=muse_voice_request_tone(440,40,50);
+            terminate_task=true; terminate_after=frame+20;
+            if(!setjmp(finish)) voice_task(NULL);
+            terminate_task=false;
+            if(queued || toned || writes) fprintf(stderr,"344: play_sound %d request_tone %d writes %d\n",queued,toned,writes);
+            assert(!queued && !toned && !writes && !app_dones && !app_sound_waiting());
+            muse_voice_cancel_shutdown();
+        } else if(scenario==345) {
+            /* A power-off called off (USB came during the goodbye, or the board couldn't power off): what it cut
+             * stays cut, and an app's sound and tone asked for after it play whole. */
+            assert(muse_voice_play_sound(pcm,2*MUSE_AUDIO_CHUNK,app_done,NULL));
+            assert(muse_voice_request_tone(440,2000,50));
+            input_context=true; muse_voice_shutdown(0); muse_voice_cancel_shutdown(); input_context=false;
+            if(!(app_dones==1 && !app_played && !app_sound_waiting()))
+                fprintf(stderr,"345: dones %d played %d queued %d tone %d\n",app_dones,app_played,s_sounds,s_tone);
+            assert(app_dones==1 && !app_played && app_left==0 && !app_sound_waiting());   /* told cut at the shutdown */
+            assert(muse_voice_play_sound(pcm,2*MUSE_AUDIO_CHUNK,app_done,NULL)==1);
+            assert(muse_voice_request_tone(440,40,50));
+            terminate_task=true; terminate_after=frame+20;
+            if(!setjmp(finish)) voice_task(NULL);
+            terminate_task=false;
+            if(!(app_dones==2 && app_played && writes==5)) fprintf(stderr,"345: dones %d played %d writes %d\n",app_dones,app_played,writes);
+            assert(app_dones==2 && app_played && app_left==0 && !app_sound_waiting());
+            assert(writes==5);   /* the 40 ms tone's two chunks, then the buffer's two and its fade-out */
         } else if(scenario==261) {
             /* A phone's turn shows Muse thinking: a sound already queued waits for it to end. */
             assert(muse_voice_play_sound(pcm,2*MUSE_AUDIO_CHUNK,app_done,NULL));
@@ -3069,6 +3222,124 @@ int main(int argc,char **argv) {
         return 0;
     }
 #endif
+#if CONFIG_MUSE_BOARD_SENSECAP_WATCHER
+    if (scenario==55 || scenario==56) {
+        /* The SenseCAP Watcher with live calls, through the input task's own wheel code (watcher_buttons) into the
+         * voice task. A wheel click sleeps, so the wheel posts its press only once held MUSE_WHEEL_HOLD_MS. 55 lets
+         * go 100 ms after that: the tap that starts a call, as on other boards (devices/README.md), hands-free,
+         * no note. 56 holds on 400 ms: a voice note, never a call. */
+        voice_board.audio_init = wheel_audio_init;
+        clock_us = 1000000;
+        watcher_buttons(MUSE_BTN_TALK_PRESS);   /* the press edge: nothing posted, it may be a click */
+        assert(!queue.n);
+        clock_us += MUSE_WHEEL_HOLD_MS * 1000;
+        watcher_buttons(0);   /* still held: push-to-talk starts */
+        assert(queue.n == 1 && queue.items[0].type == MUSE_PTT_DOWN);
+        wheel_up_at_us = clock_us + (scenario == 55 ? 100000 : 400000);
+        terminate_task = true; terminate_after = 80;
+        int outcome = setjmp(finish);
+        if (!outcome) voice_task(NULL);
+        bool ok = scenario == 55 ? outcome == 1 && starts == 1 && free_starts == 1 && !notes
+                                 : outcome == 2 && notes == 1 && !starts;
+        if (!ok) fprintf(stderr, "%d: outcome %d, calls %d (hands-free %d), notes %d\n", scenario, outcome, starts, free_starts, notes);
+        assert(ok);
+        return 0;
+    }
+    if (scenario==57) {
+        /* The Watcher's hands-free call says "In a call, press to hang up". A ~100 ms wheel click a few reads into it
+         * (a click that sleeps the screen out of a call) hangs up at once, and the screen, with the capture ring on
+         * it, is never dark while the call's mic is open. Once the call is over, a click sleeps the screen again (the
+         * camera build's a moment later, a second click opening the camera instead). */
+        voice_board.audio_init = wheel_audio_init;
+        clock_us = 1000000;
+        watcher_buttons(MUSE_BTN_TALK_PRESS);
+        clock_us += MUSE_WHEEL_HOLD_MS * 1000;
+        watcher_buttons(0);
+        assert(queue.n == 1 && queue.items[0].type == MUSE_PTT_DOWN);
+        wheel_up_at_us = clock_us + 100000;   /* the tap that starts the call */
+        on_read = wheel_in_call;
+        terminate_task = true; terminate_after = 400;
+        int outcome = setjmp(finish);
+        if (!outcome) voice_task(NULL);
+        bool ok = outcome == 5 && starts == 1 && free_starts == 1 && !notes && click_frame >= 0 &&
+                  ends == 1 && hangup_frame >= 0 && hangup_frame <= click_frame + 7 &&   /* within 40 ms of letting go */
+                  !dark_call_reads && sleep_state;
+#if CONFIG_MUSE_WATCHER_CAMERA
+        ok = ok && !camera_toggles;
+#endif
+        if (!ok) fprintf(stderr, "57: outcome %d, calls %d, notes %d, ends %d, click at %d, hung up at %d, "
+                         "%d reads of the call's mic on a dark screen, asleep after %d\n", outcome, starts, notes, ends,
+                         click_frame, hangup_frame, dark_call_reads, sleep_state);
+        assert(ok);
+        return 0;
+    }
+#endif
+    if (scenario==58) {
+        /* No sleep hides a live mic, as for a toggled note: not while a call is up, nor while any capture runs (the
+         * ring on), whoever asks: this task's buttons, console and the camera build's deferred click (set_asleep()),
+         * and Settings > Display > Sleep now and the button menu's, which call muse_state_set_asleep(true) straight
+         * (muse_input_start() gives muse_state the veto). Otherwise each sleeps as before, and waking still wakes. */
+        assert(muse_input_start(&queue) == ESP_OK);
+        for (int settings = 0; settings < 2; settings++) {
+#if CONFIG_MUSE_REALTIME_VOICE
+            static const muse_voice_view_t up[] = { MUSE_VOICE_VIEW_CONNECTING, MUSE_VOICE_VIEW_READY,
+                                                    MUSE_VOICE_VIEW_LISTENING, MUSE_VOICE_VIEW_SPEAKING };
+            for (size_t i = 0; i < sizeof(up) / sizeof(up[0]); i++) {
+                atomic_store(&s_call_view, up[i]);
+                if (settings) muse_state_set_asleep(true); else set_asleep(true, "harness");
+                assert(!sleep_state);
+            }
+            atomic_store(&s_call_view, MUSE_VOICE_VIEW_NONE);
+#endif
+            muse_mic_ring_set(true);   /* a note's hold, a client's start_mic */
+            if (settings) muse_state_set_asleep(true); else set_asleep(true, "harness");
+            assert(!sleep_state);
+            muse_mic_ring_set(false);
+            if (settings) muse_state_set_asleep(true); else set_asleep(true, "harness");
+            assert(sleep_state);
+            set_asleep(false, "harness");
+            assert(!sleep_state);
+        }
+        return 0;
+    }
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (scenario==59) {
+        /* A call that comes up on a dark screen (put out by a click after the call was asked for, while it waited its
+         * turn) lights it: the call's mic is never open unseen. */
+        sleep_state = true;
+        muse_input_event_t e = {.type = MUSE_PTT_CALL, .epoch = muse_input_call_epoch(), .at_us = clock_us};
+        xQueueSend(&queue, &e, 0);
+        on_read = count_dark_call;
+        terminate_task = true; terminate_after = 40;
+        if (!setjmp(finish)) voice_task(NULL);
+        if (starts != 1 || dark_call_reads || sleep_state)
+            fprintf(stderr, "59: calls %d, %d reads of the call's mic on a dark screen, asleep %d\n", starts,
+                    dark_call_reads, sleep_state);
+        assert(starts == 1 && !dark_call_reads && !sleep_state);
+        return 0;
+    }
+    if (scenario==60) {
+        /* Settings > Display > Sleep now a few reads into a hands-free Wi-Fi call. Its button calls
+         * muse_state_set_asleep(true) straight, as the button menu's and the e-paper Settings' Sleep now do, not this
+         * task's set_asleep(): the screen, with the capture ring on it, stays lit while the call's mic is open
+         * (muse_input_start() gave muse_state the veto). Once the call is over, Sleep now sleeps again. */
+        assert(muse_input_start(&queue) == ESP_OK);
+        muse_input_event_t e = {.type = MUSE_PTT_CALL, .epoch = muse_input_call_epoch(), .at_us = clock_us};
+        xQueueSend(&queue, &e, 0);
+        on_read = sleep_now_in_call;
+        terminate_task = true; terminate_after = 40;
+        if (!setjmp(finish)) voice_task(NULL);
+        bool over = !muse_voice_in_call();
+        muse_state_set_asleep(true);   /* the call over: Sleep now */
+        bool ok = starts == 1 && free_starts == 1 && sleep_now_frame >= 0 && call_reads_after_sleep_now > 0 &&
+                  !dark_call_reads && over && sleep_state;
+        if (!ok) fprintf(stderr, "60: calls %d (hands-free %d), Sleep now at %d, %d of the call's reads after it, %d on a "
+                         "dark screen, call over %d, asleep after it %d\n", starts, free_starts, sleep_now_frame,
+                         call_reads_after_sleep_now, dark_call_reads, over, sleep_state);
+        assert(ok);
+        return 0;
+    }
+#endif
     if (scenario>=41 && scenario<=43) {
         /* A held talk key talks from a dark panel. The press wakes it and
          * counts HOLD_MS (250) from the press itself, however long the resting
@@ -3315,6 +3586,50 @@ int main(int argc,char **argv) {
         assert(mic_at[50] && mic_p0[50]==150*8/256);   /* over Muse, no talker: attenuated */
         for(int f=61;f<=66;f++) assert(mic_at[f] && mic_p0[f]==100+f);   /* barged in: in full through the tail */
         assert(mic_at[90] && mic_p0[90]==190);
+        return 0;
+    }
+    if (scenario>=350 && scenario<=356) {
+#if CONFIG_MUSE_WAKEWORD_ENABLE
+        /* A call the wake word asked for (muse_input_call_wake: synthetic, with the disable generation of its wake)
+         * never opens the mic once listening is turned off since, wherever it is: 350 still queued, 351 kept for the
+         * idle loop, 352 asked for mid-reply (no reply stops for it), 353 waiting for Wi-Fi (Muse back after:
+         * nothing starts, "Connecting" goes), 354 running (hung up at once: no audio from that read on). 355: a call
+         * asked for any other way runs on when listening goes off; 356: a wake's call with listening on starts. */
+        muse_input_event_t e={.type=MUSE_PTT_CALL,.epoch=muse_input_call_epoch(),.at_us=clock_us,
+                              .synthetic=scenario!=355,.disables=wanted_disables};
+        if (scenario==352) {
+            ring_script=true;
+            terminate_task=true; terminate_after=60;
+            if(!setjmp(finish)) voice_task(NULL);
+            assert(!turn_cancels && !starts && !reply_interrupts && !s_call_kept);
+            return 0;
+        }
+        if (scenario==351) {
+            assert(keep_call(&e) && s_call_kept);   /* kept while the voice task was busy */
+            wanted_disables++;                       /* then listening off, and on again */
+        } else {
+            if (scenario==353) { on_battery=true; ready=false; }   /* Wi-Fi napping: the call waits for it */
+            xQueueSend(&queue,&e,0);
+            if (scenario==350) wanted_disables++;   /* off before the voice task reads it */
+        }
+        terminate_task=true; terminate_after=60;
+        if(!setjmp(finish)) voice_task(NULL);
+        assert(!ptt_starts && !call_keypads && !s_call_kept);
+        if (scenario<=353) {
+            assert(!starts && !delivered);
+            if (scenario==353) assert(wifi_applies==1 && !s_call_wifi_asked && strncmp(caption,"Connecting",10));
+        } else {
+            assert(starts==1 && mic_at[5]);   /* live, the mic open */
+            if (scenario==354) {
+                for (int f=8; f<128; f++) assert(!mic_at[f]);   /* hung up at the read listening went off in */
+                assert(ends==1);
+            } else {
+                for (int f=8; f<16; f++) assert(mic_at[f]);   /* until the call's own end */
+            }
+        }
+#else
+        assert(0);
+#endif
         return 0;
     }
     if (scenario==95) {

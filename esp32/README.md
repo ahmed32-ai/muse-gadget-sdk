@@ -222,9 +222,18 @@ outages, which Muse reads with `device.health`. After a silent drop, the device
 checks the internet by opening a TCP connection to 1.1.1.1 (then 8.8.8.8) on
 port 443; it sends no data.
 
+## Automatic display orientation
+
+On the Waveshare S3-175C and S3-18 (upright and upside down only), enable
+`CONFIG_MUSE_MOTION_GESTURES` and `CONFIG_MUSE_SCREEN_ROTATION` in a build
+without video for **Display → Orientation**. Auto waits for half a second of stable tilt. Hold the screen
+upright and tap **Set upright** to calibrate. A fixed angle stops automatic
+rotation. The button hints follow the physical buttons. Lift to wake and
+face-down quiet remain separate settings.
+
 ## Wi-Fi setup from a phone
 
-On the Waveshare S3-18, builds with `CONFIG_MUSE_WIFI_PORTAL=y` can
+On the Waveshare S3-18, S3-175 and S3-175C, builds with `CONFIG_MUSE_WIFI_PORTAL=y` can
 [add Wi-Fi from a phone](docs/wifi-portal.md) using a temporary hotspot.
 Confirm the network name on the gadget before joining. The on-screen
 keyboard remains available.
@@ -381,6 +390,7 @@ board's 12-LED ring, which the XVF3800 drives over I2C.
 | LilyGO T-Embed CC1101 | UI, rotary encoder menu, knob push-to-talk, side button, PDM mic and MAX98357A speaker | `tools/muse/board.sh build tembed-cc1101` |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5 | 3.5 inch touch UI, push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/waveshare-p4-lcd35.md) |
 | Waveshare ESP32-P4-WIFI6-Touch-LCD-4.3 (experimental) | 4.3 inch touch UI, push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/waveshare-p4-lcd43.md) |
+| M5Stack Tab5 (experimental) | 5 inch touch UI in landscape, screen push-to-talk, settings, images; Wi-Fi and BLE on its C6 | [Setup](devices/m5stack-tab5.md) |
 | SpotPear ESP32-AI-1.28 v1.0 (experimental) | Round UI, BOOT push-to-talk, MAX98357A speaker and NP0557 mic | `tools/muse/board.sh build spotpear` |
 | VIEWE SmartRing-Plus | UI, round touch, on-screen mic, settings, images | `tools/muse/board.sh build smartring-plus` |
 | M5Stack StickC Plus2 | UI, push-to-talk, two-button menu, images | see [`AGENTS.md`](AGENTS.md#boards-with-the-full-ui-by-hand) |
@@ -522,6 +532,16 @@ include it. While listening, the microphone stays powered when the screen
 sleeps, so battery life is much shorter.
 [`components/muse_wakeword/README.md`](components/muse_wakeword/README.md)
 has the details and costs.
+
+Muse answers a voice note in text, so a wake-word note gets captions in
+silence. To have Muse answer aloud, add `MUSE_CALLS=1`
+(`MUSE_WAKEWORD=1 MUSE_CALLS=1 tools/muse/board.sh build|flash <board>`): the
+build adds live voice calls and "Hey Muse" starts a hands-free call, in which
+Muse speaks, in place of a note. The call starts at the wake rather than once
+speech follows it, so a false wake streams the microphone to Muse until the
+call ends: after the idle limit in a quiet room, up to the length limit while
+speech keeps it going. Turning listening off hangs the call up. It's off in
+every board overlay.
 
 On the screenless reSpeaker XVF3800 the profile compiles the wake word in,
 and listening is turned on over USB: the web flasher's Device settings, or
@@ -818,7 +838,7 @@ their upstream licenses:
   button-menu fonts, are subsets of GNU Unifont (SIL OFL 1.1, or GPL-2.0+ with
   the font embedding exception; see
   [`LICENSE-unifont.txt`](components/muse/fonts/LICENSE-unifont.txt)), Noto
-  Sans SC and Noto Sans KR (SIL OFL 1.1; see
+  Sans SC, Noto Sans TC and Noto Sans KR (SIL OFL 1.1; see
   [`LICENSE-noto-cjk.txt`](components/muse/fonts/LICENSE-noto-cjk.txt)) and
   Montserrat Medium (SIL OFL 1.1), and its `fonts/type/` subsets of Montserrat
   Medium and SemiBold (SIL OFL 1.1; see

@@ -96,6 +96,9 @@ class SpkDsp(unittest.TestCase):
             self.assertGreater(ratio, 1.8)
             self.assertLess(ratio, 2.2)
 
+    def test_leaving_equalizer_preview_restores_last_saved_settings(self):
+        self.assertEqual(self.run_h('eq_restore').split(), ['3', '2', '0'])
+
     # ---- the limiter and the final clamp ----
 
     def test_limiter_ceiling_never_exceeded(self):

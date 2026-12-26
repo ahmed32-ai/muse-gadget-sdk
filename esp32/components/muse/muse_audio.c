@@ -681,9 +681,27 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     return ESP_OK;
 }
 
-esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
+static int pcm_peak(const int16_t *mono, size_t frames)
 {
+    int peak = 0;
+    for (size_t i = 0; i < frames; i++) {
+        int sample = mono[i] < 0 ? -(int)mono[i] : mono[i];
+        if (sample > peak) {
+            peak = sample;
+        }
+    }
+    return peak;
+}
+
+esp_err_t muse_audio_write_with_peak(const int16_t *mono, size_t frames, int *peak)
+{
+    if (peak) {
+        *peak = 0;
+    }
     if ((!s_chain && !s_eq) || !frames) {
+        if (peak) {
+            *peak = pcm_peak(mono, frames);
+        }
         return muse_audio_write_chained(mono, frames);
     }
     int64_t now = esp_timer_get_time();
@@ -704,6 +722,12 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
         if (s_eq) {
             muse_spk_eq_process(s_eq, piece, n, MUSE_AUDIO_RATE);
         }
+        if (peak) {
+            int piece_peak = pcm_peak(piece, n);
+            if (piece_peak > *peak) {
+                *peak = piece_peak;
+            }
+        }
         err = muse_audio_write_chained(piece, n);
         mono += n;
         frames -= n;
@@ -712,16 +736,9 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
     return err;
 }
 
-void muse_audio_speaker_preview(const int16_t *mono, int16_t *preview, size_t frames)
+esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
 {
-    if (!mono || !preview || !frames) {
-        return;
-    }
-    memcpy(preview, mono, frames * sizeof(*preview));
-    if (muse_board->speaker_equalizer && s_eq) {
-        muse_spk_eq_t preview_eq = *s_eq;
-        muse_spk_eq_process(&preview_eq, preview, frames, MUSE_AUDIO_RATE);
-    }
+    return muse_audio_write_with_peak(mono, frames, NULL);
 }
 
 void muse_audio_write_end(void)

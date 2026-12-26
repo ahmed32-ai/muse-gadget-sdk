@@ -582,6 +582,17 @@ bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c)
     return true;
 }
 
+void muse_spk_eq_restore(void)
+{
+    eq_cfg_ready();
+    CFG_LOCK();
+    if (memcmp(&s_eq_cfg, &s_eq_committed, sizeof(s_eq_cfg)) != 0) {
+        s_eq_cfg = s_eq_committed;
+        s_eq_gen += 2;
+    }
+    CFG_UNLOCK();
+}
+
 void muse_spk_eq_process(muse_spk_eq_t *eq, int16_t *pcm, size_t n, int rate)
 {
     if (!eq || !pcm || !n) {

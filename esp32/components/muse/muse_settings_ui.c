@@ -1043,6 +1043,9 @@ static void drop(lv_obj_t *p)
         muse_audio_set_volume(muse_settings_volume());
         s_eq_vol_live = false;
     }
+    if (p == s_eq) {
+        muse_spk_eq_restore();
+    }
 #if CONFIG_MUSE_AVATAR_SYNC && CONFIG_MUSE_PIXEL_AVATAR
     if (p == s_avatar_sources) s_avatar_source_error = NULL;
 #endif

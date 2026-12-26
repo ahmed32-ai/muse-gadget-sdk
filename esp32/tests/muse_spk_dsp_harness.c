@@ -22,6 +22,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1   /* M_PI and clock_gettime: glibc declares it only with this (macOS and newlib do anyway) */
 #endif
+#include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -218,6 +219,21 @@ int main(int argc, char **argv)
                sqrt(flat_sq / measured),
                sqrt(boosted_sq / measured), peak, limited_peak, blob_ok, bad_blob_ok,
                muse_spk_eq_settings_ok(&decoded), invalid_ok, invalid_boost_ok, MUSE_SPK_EQ_MAX_BOOST_DB);
+        return 0;
+    }
+    if (!strcmp(c, "eq_restore")) {
+        muse_spk_eq_cfg_t committed, preview, restored;
+        muse_spk_eq_defaults(&committed);
+        committed.band_db[0] = 2;
+        committed.boost_db = 3;
+        assert(muse_spk_eq_set(&committed));
+        preview = committed;
+        preview.band_db[3] = 5;
+        preview.boost_db = 18;
+        assert(muse_spk_eq_preview(&preview));
+        muse_spk_eq_restore();
+        muse_spk_eq_config(&restored, NULL);
+        printf("%d %d %d\n", restored.boost_db, restored.band_db[0], restored.band_db[3]);
         return 0;
     }
     if (!strcmp(c, "bands")) {

@@ -178,6 +178,9 @@ int main(void)
     s_now += 1000 * 1000;
     assert(muse_audio_read(pcm, MUSE_AUDIO_CHUNK) == ESP_OK);
     assert(s_opens == 2 && s_spk_open && s_mic_open);
+    for (int i = 0; i < MUSE_AUDIO_CHUNK; i++) pcm[i] = i == 17 ? -4321 : 123;
+    int peak = 0;
+    assert(muse_audio_write_with_peak(pcm, MUSE_AUDIO_CHUNK, &peak) == ESP_OK && peak == 4321);
     assert(muse_audio_write(pcm, MUSE_AUDIO_CHUNK) == ESP_OK);
     printf("deferred, then opened by a read\n");
 

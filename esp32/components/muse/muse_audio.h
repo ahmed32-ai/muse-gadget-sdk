@@ -67,9 +67,9 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames);
  * all of them, on the voice task). */
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames);
 
-/* Copy playback through the board's peak-limited speaker EQ without writing
- * it: callers that gate by playback level can measure what the codec receives. */
-void muse_audio_speaker_preview(const int16_t *mono, int16_t *preview, size_t frames);
+/* Write playback and optionally return the processed PCM's peak absolute
+ * sample, without an extra pass through the speaker DSP. */
+esp_err_t muse_audio_write_with_peak(const int16_t *mono, size_t frames, int *peak);
 /* The same for samples that already went through the board's chain or
  * never should: written as they are. The musegadgets player runs its own
  * chain instance, so a barge-in's clear hands its rewind back post-chain

@@ -130,6 +130,7 @@ bool muse_spk_eq_settings_ok(const muse_spk_eq_cfg_t *c);
 void muse_spk_eq_config(muse_spk_eq_cfg_t *out, uint32_t *gen);
 bool muse_spk_eq_preview(const muse_spk_eq_cfg_t *c);   /* live update, RAM only */
 bool muse_spk_eq_set(const muse_spk_eq_cfg_t *c);       /* live update and persist */
+void muse_spk_eq_restore(void);                         /* discard previews and restore the last saved settings */
 void muse_spk_eq_blob_pack(const muse_spk_eq_cfg_t *c, uint8_t out[MUSE_SPK_EQ_BLOB_LEN]);
 bool muse_spk_eq_blob_unpack(const uint8_t *blob, size_t len, muse_spk_eq_cfg_t *c);
 void muse_spk_eq_process(muse_spk_eq_t *eq, int16_t *pcm, size_t n, int rate);
